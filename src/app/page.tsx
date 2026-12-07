@@ -2,19 +2,27 @@
 
 import { useEffect, useState } from "react";
 import { APP_NAV, type AppRoute } from "./navigation";
-import AuthPage, { clearAuthSession, readAuthSession, type AuthRole, type AuthSession } from "./auth";
+import AuthPage, {
+  clearLegacyAuthSession,
+  fetchUserProfile,
+  type AuthRole,
+  type AuthSession,
+} from "./auth";
+import { createClient } from "@/lib/supabase/client";
 import PelangganDashboard from "./pelanggan-dashboard";
 import ProfilPelanggan from "./profil-pelanggan";
 import PesananSaya from "./pesanan-saya";
 import FormulirPemesanan from "./formulir-pemesanan";
 import DashboardTukang from "./dashboard-tukang";
+import TukangPending from "./tukang-pending";
+import TukangRejected from "./tukang-rejected";
 import RiwayatTransaksi from "./riwayat-transaksi";
 import DashboardAdmin from "./dashboard-admin";
 
 const ROUTE_STORAGE_KEY = "tukang-o.route.v1";
 
 const ROLE_ROUTES: Record<AuthRole, AppRoute[]> = {
-  PELANGGAN: [
+  CLIENT: [
     "/pelanggan",
     "/pesanan-saya",
     "/pelanggan-profil",
@@ -28,6 +36,8 @@ const ROLE_ROUTES: Record<AuthRole, AppRoute[]> = {
     "/tukang-detail",
     "/tukang-riwayat",
     "/tukang-profil",
+    "/tukang-pending",
+    "/tukang-rejected",
   ],
   ADMIN: [
     "/admin",
@@ -46,6 +56,7 @@ const TUKANG_RETURN_ROUTES: AppRoute[] = [
 ];
 
 type StoredRoute = {
+  userId: string;
   role: AuthRole;
   path: AppRoute;
   orderId?: string;
@@ -55,7 +66,7 @@ type StoredRoute = {
 
 type RouteExtra = {
   orderId?: string | null;
-  returnPath?: AppRoute | null;
+  returnPath?: string | null;
   tab?: string | null;
 };
 
@@ -64,23 +75,45 @@ function readStoredRoute(session: AuthSession): StoredRoute | null {
     const raw = window.localStorage.getItem(ROUTE_STORAGE_KEY);
     if (!raw) return null;
     const stored = JSON.parse(raw) as Partial<StoredRoute>;
+    if (!stored.userId || stored.userId !== session.id) return null;
     if (!stored.role || !stored.path || stored.role !== session.role) return null;
     if (!ROLE_ROUTES[session.role].includes(stored.path)) return null;
+    // Route tersimpan harus konsisten dengan status approval akun saat ini.
+    // Tanpa ini, route lama (mis. /tukang-pending) bisa terbawa setelah akun
+    // diganti atau setelah status approval berubah.
+    if (session.role === "TUKANG") {
+      if (session.approval_status === "pending" && stored.path !== "/tukang-pending") return null;
+      if (session.approval_status === "rejected" && stored.path !== "/tukang-rejected") return null;
+      if (
+        session.approval_status === "approved" &&
+        (stored.path === "/tukang-pending" || stored.path === "/tukang-rejected")
+      ) {
+        return null;
+      }
+    }
     const orderId = typeof stored.orderId === "string" && stored.orderId.trim() ? stored.orderId.trim() : undefined;
     const returnPath =
       stored.returnPath && TUKANG_RETURN_ROUTES.includes(stored.returnPath) ? stored.returnPath : undefined;
     const tab = typeof stored.tab === "string" && stored.tab ? stored.tab : undefined;
-    return { role: stored.role, path: stored.path, orderId, returnPath, tab };
+    return { userId: stored.userId, role: stored.role, path: stored.path, orderId, returnPath, tab };
   } catch {
     return null;
   }
 }
 
+function clearStoredRoute() {
+  try {
+    window.localStorage.removeItem(ROUTE_STORAGE_KEY);
+  } catch {
+    return;
+  }
+}
+
 function saveStoredRoute(session: AuthSession, path: AppRoute, extra: RouteExtra = {}) {
   try {
-    const payload: StoredRoute = { role: session.role, path };
+    const payload: StoredRoute = { userId: session.id, role: session.role, path };
     if (extra.orderId) payload.orderId = extra.orderId;
-    if (extra.returnPath) payload.returnPath = extra.returnPath;
+    if (extra.returnPath) payload.returnPath = extra.returnPath as AppRoute;
     if (extra.tab) payload.tab = extra.tab;
     window.localStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify(payload));
   } catch {
@@ -113,9 +146,18 @@ export default function Home() {
   const [tukangTab, setTukangTab] = useState<string | null>(null);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const stored = readAuthSession();
-      if (!stored) {
+    const supabase = createClient();
+    let cancelled = false;
+
+    (async () => {
+      const {
+        data: { session: activeSession },
+      } = await supabase.auth.getSession();
+      if (cancelled) return;
+
+      if (!activeSession) {
+        clearLegacyAuthSession();
+        clearStoredRoute();
         setSession(null);
         setPage("/auth");
         setSelectedOrderId(null);
@@ -125,18 +167,52 @@ export default function Home() {
         return;
       }
 
-      const storedRoute = readStoredRoute(stored);
-      const nextPage = storedRoute?.path ?? stored.target;
-      saveStoredRoute(stored, nextPage, restoreExtras(storedRoute));
-      setSession(stored);
+      const profile = await fetchUserProfile(activeSession.user.id);
+      if (cancelled) return;
+
+      if (!profile) {
+        setSession(null);
+        setPage("/auth");
+        setSelectedOrderId(null);
+        setDetailReturn(null);
+        setTukangTab(null);
+        setSessionReady(true);
+        return;
+      }
+
+      clearLegacyAuthSession();
+      const storedRoute = readStoredRoute(profile);
+      const nextPage = storedRoute?.path ?? profile.target;
+      saveStoredRoute(profile, nextPage, restoreExtras(storedRoute));
+      setSession(profile);
       setPage(nextPage);
       setSelectedOrderId(storedRoute?.orderId ?? null);
-      setDetailReturn(storedRoute?.returnPath ? { path: storedRoute.returnPath, tab: storedRoute.tab } : null);
+      setDetailReturn(
+        storedRoute?.returnPath ? { path: storedRoute.returnPath, tab: storedRoute.tab } : null,
+      );
       setTukangTab(storedRoute?.tab ?? null);
       setSessionReady(true);
-    }, 0);
+    })();
 
-    return () => window.clearTimeout(timer);
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        clearLegacyAuthSession();
+        clearStoredRoute();
+        setSession(null);
+        setPage("/auth");
+        setSelectedOrderId(null);
+        setDetailReturn(null);
+        setTukangTab(null);
+        setSessionReady(true);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
   }, []);
 
   const resetScroll = () => {
@@ -157,19 +233,37 @@ export default function Home() {
     saveStoredRoute(session, next, effectiveExtra);
     setPage(next);
     setSelectedOrderId("orderId" in effectiveExtra ? effectiveExtra.orderId ?? null : null);
-    setDetailReturn(effectiveExtra.returnPath ? { path: effectiveExtra.returnPath, tab: effectiveExtra.tab ?? undefined } : null);
+    setDetailReturn(
+      effectiveExtra.returnPath
+        ? { path: effectiveExtra.returnPath as AppRoute, tab: effectiveExtra.tab ?? undefined }
+        : null,
+    );
     setTukangTab(effectiveExtra.tab ?? null);
     resetScroll();
   };
 
-  const navigate = (path: AppRoute) => {
+  const navigate = async (path: AppRoute) => {
     if (path === "/auth") {
-      clearAuthSession();
+      const supabase = createClient();
+      try {
+        // Tunggu signOut benar-benar selesai sebelum menampilkan form login,
+        // supaya sesi akun lama tidak menimpa sesi akun berikutnya.
+        const { error } = await supabase.auth.signOut();
+        if (error) {
+          // Sesi lokal tetap dibersihkan meskipun server menolak signOut.
+          clearLegacyAuthSession();
+        }
+      } catch {
+        clearLegacyAuthSession();
+      }
+      clearLegacyAuthSession();
+      clearStoredRoute();
       setSession(null);
       setPage("/auth");
       setSelectedOrderId(null);
       setDetailReturn(null);
       setTukangTab(null);
+      setSessionReady(true);
       resetScroll();
       return;
     }
@@ -193,32 +287,22 @@ export default function Home() {
   };
 
   const handleAuthenticated = (next: AuthSession) => {
+    clearLegacyAuthSession();
     const storedRoute = readStoredRoute(next);
     const nextPage = storedRoute?.path ?? next.target;
     saveStoredRoute(next, nextPage, restoreExtras(storedRoute));
     setSession(next);
     setPage(nextPage);
     setSelectedOrderId(storedRoute?.orderId ?? null);
-    setDetailReturn(storedRoute?.returnPath ? { path: storedRoute.returnPath, tab: storedRoute.tab } : null);
+    setDetailReturn(
+      storedRoute?.returnPath ? { path: storedRoute.returnPath, tab: storedRoute.tab } : null,
+    );
     setTukangTab(storedRoute?.tab ?? null);
     resetScroll();
   };
 
   const requestedPage: AppRoute = !session ? "/auth" : page === "/" ? session.target : page;
   const currentPage: AppRoute = !session ? "/auth" : resolveRouteForSession(session, requestedPage);
-
-  const tukangProps = {
-    onNavigate: navigate,
-    selectedOrderId,
-    returnPath: detailReturn?.path ?? null,
-    returnTab: detailReturn?.tab ?? null,
-    initialTab: tukangTab,
-    onOpenOrderDetail: openOrderDetail,
-    onSelectOrder: selectTukangOrder,
-    onOpenWallet: openWallet,
-    onRiwayatTabChange: (tab: "proyek" | "dompet") => go("/tukang-riwayat", { tab }),
-    onBackFromDetail: backFromDetail,
-  };
 
   if (!sessionReady) {
     return (
@@ -234,39 +318,85 @@ export default function Home() {
     );
   }
 
+  if (sessionReady && !session) {
+    return <AuthPage onAuthenticated={handleAuthenticated} />;
+  }
+
+  if (!session) {
+    return null;
+  }
+
+  // Guard sisi klien: TUKANG pending/rejected hanya boleh akses halaman masing-masing.
+  // Server-side protection di proxy.ts juga menerapkan aturan ini.
+  let effectivePage: AppRoute = currentPage;
+  if (session.role === "TUKANG") {
+    if (session.approval_status === "pending" && currentPage !== "/tukang-pending") {
+      effectivePage = "/tukang-pending";
+    } else if (
+      session.approval_status === "rejected" &&
+      currentPage !== "/tukang-rejected"
+    ) {
+      effectivePage = "/tukang-rejected";
+    }
+  }
+
+  const tukangProps = {
+    user: session,
+    onNavigate: navigate,
+    selectedOrderId,
+    returnPath: detailReturn?.path ?? null,
+    returnTab: detailReturn?.tab ?? null,
+    initialTab: tukangTab,
+    onOpenOrderDetail: openOrderDetail,
+    onSelectOrder: selectTukangOrder,
+    onOpenWallet: openWallet,
+    onRiwayatTabChange: (tab: "proyek" | "dompet") => go("/tukang-riwayat", { tab }),
+    onBackFromDetail: backFromDetail,
+  };
+
   return (
     <div className="min-h-screen">
-      {currentPage === "/" && <DashboardTukang {...tukangProps} view="dashboard" />}
-      {currentPage === "/auth" && <AuthPage onAuthenticated={handleAuthenticated} />}
-      {currentPage === "/pelanggan" && <PelangganDashboard onNavigate={navigate} />}
-      {currentPage === "/pesanan-saya" && (
+      {effectivePage === "/" && <DashboardTukang {...tukangProps} view="dashboard" />}
+      {effectivePage === "/auth" && <AuthPage onAuthenticated={handleAuthenticated} />}
+      {effectivePage === "/pelanggan" && session && (
+        <PelangganDashboard onNavigate={navigate} user={session} />
+      )}
+      {effectivePage === "/pesanan-saya" && session && (
         <PesananSaya
           onNavigate={navigate}
-          name={session?.name ?? ""}
-          email={session?.email ?? ""}
+          user={session}
         />
       )}
-      {currentPage === "/pelanggan-profil" && (
+      {effectivePage === "/pelanggan-profil" && session && (
         <ProfilPelanggan
           onNavigate={navigate}
-          name={session?.name ?? ""}
-          email={session?.email ?? ""}
+          user={session}
         />
       )}
-      {currentPage === "/formulir" && <FormulirPemesanan onNavigate={navigate} />}
-      {currentPage === "/dashboard" && <DashboardTukang {...tukangProps} view="dashboard" />}
-      {currentPage === "/tukang-pesanan" && <DashboardTukang {...tukangProps} view="pesanan" />}
-      {currentPage === "/tukang-aktif" && <DashboardTukang {...tukangProps} view="aktif" />}
-      {currentPage === "/tukang-detail" && <DashboardTukang {...tukangProps} view="detail" />}
-      {currentPage === "/tukang-riwayat" && <DashboardTukang {...tukangProps} view="riwayat" />}
-      {currentPage === "/tukang-profil" && <DashboardTukang {...tukangProps} view="profil" />}
-      {currentPage === "/riwayat" && <RiwayatTransaksi onNavigate={navigate} />}
-      {currentPage === "/admin" && <DashboardAdmin onNavigate={navigate} view="dashboard" />}
-      {currentPage === "/admin-pengguna" && <DashboardAdmin onNavigate={navigate} view="pengguna" />}
-      {currentPage === "/admin-verifikasi" && <DashboardAdmin onNavigate={navigate} view="verifikasi" />}
-      {currentPage === "/admin-pesanan" && <DashboardAdmin onNavigate={navigate} view="pesanan" />}
-      {currentPage === "/admin-laporan" && <DashboardAdmin onNavigate={navigate} view="laporan" />}
-      {currentPage === "/admin-pengaturan" && <DashboardAdmin onNavigate={navigate} view="pengaturan" />}
+      {effectivePage === "/formulir" && session && (
+        <FormulirPemesanan onNavigate={navigate} user={session} />
+      )}
+      {effectivePage === "/dashboard" && <DashboardTukang {...tukangProps} view="dashboard" />}
+      {effectivePage === "/tukang-pesanan" && <DashboardTukang {...tukangProps} view="pesanan" />}
+      {effectivePage === "/tukang-aktif" && <DashboardTukang {...tukangProps} view="aktif" />}
+      {effectivePage === "/tukang-detail" && <DashboardTukang {...tukangProps} view="detail" />}
+      {effectivePage === "/tukang-riwayat" && <DashboardTukang {...tukangProps} view="riwayat" />}
+      {effectivePage === "/tukang-profil" && <DashboardTukang {...tukangProps} view="profil" />}
+      {effectivePage === "/tukang-pending" && session && (
+        <TukangPending onNavigate={navigate} user={session} />
+      )}
+      {effectivePage === "/tukang-rejected" && session && (
+        <TukangRejected onNavigate={navigate} user={session} />
+      )}
+      {effectivePage === "/riwayat" && session && (
+        <RiwayatTransaksi onNavigate={navigate} user={session} />
+      )}
+      {effectivePage === "/admin" && <DashboardAdmin onNavigate={navigate} view="dashboard" user={session} />}
+      {effectivePage === "/admin-pengguna" && <DashboardAdmin onNavigate={navigate} view="pengguna" user={session} />}
+      {effectivePage === "/admin-verifikasi" && <DashboardAdmin onNavigate={navigate} view="verifikasi" user={session} />}
+      {effectivePage === "/admin-pesanan" && <DashboardAdmin onNavigate={navigate} view="pesanan" user={session} />}
+      {effectivePage === "/admin-laporan" && <DashboardAdmin onNavigate={navigate} view="laporan" user={session} />}
+      {effectivePage === "/admin-pengaturan" && <DashboardAdmin onNavigate={navigate} view="pengaturan" user={session} />}
 
       {sessionReady && session ? (
         <div className="pointer-events-none fixed bottom-4 right-4 z-[100] flex flex-col items-end gap-2 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 hover:pointer-events-auto hover:opacity-100">

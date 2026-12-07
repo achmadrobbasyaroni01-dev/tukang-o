@@ -25,12 +25,39 @@ export async function proxy(request: NextRequest) {
 
   const {
     data: { user },
+    error,
   } = await supabase.auth.getUser();
 
-  if (!user) {
+  if (!user || error) {
     const url = request.nextUrl.clone();
     url.pathname = "/auth";
     return NextResponse.redirect(url);
+  }
+
+  // Ambil profil dari sumber data tepercaya (database) untuk otorisasi.
+  // localStorage tidak dipercaya sebagai sumber otorisasi.
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("role, approval_status")
+    .eq("id", user.id)
+    .single();
+
+  if (profile) {
+    const role = String(profile.role ?? "").toUpperCase();
+    const approvalStatus = profile.approval_status ?? "approved";
+
+    // TUKANG pending atau rejected hanya boleh akses halaman informasi masing-masing.
+    // Aplikasi ini memakai state routing client-side pada "/" (halaman /tukang-pending
+    // dan /tukang-rejected adalah state, bukan route Next.js). Karena itu jangan
+    // redirect ke path yang tidak punya route fisik (akan menghasilkan 404);
+    // cukup kembalikan ke "/" dan biarkan guard client menampilkan halaman status.
+    if (role === "TUKANG" && approvalStatus !== "approved") {
+      const url = request.nextUrl.clone();
+      if (url.pathname !== "/" && url.pathname !== "/auth") {
+        url.pathname = "/";
+        return NextResponse.redirect(url);
+      }
+    }
   }
 
   return supabaseResponse;

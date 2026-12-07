@@ -17,7 +17,9 @@ export type AppRoute =
   | "/tukang-aktif"
   | "/tukang-detail"
   | "/tukang-riwayat"
-  | "/tukang-profil";
+  | "/tukang-profil"
+  | "/tukang-pending"
+  | "/tukang-rejected";
 
 export const APP_NAV: { path: AppRoute; label: string; icon: string }[] = [
   { path: "/", label: "Beranda", icon: "home" },

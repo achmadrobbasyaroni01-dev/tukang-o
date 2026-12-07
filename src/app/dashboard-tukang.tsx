@@ -1,15 +1,21 @@
 ﻿"use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import Image from "next/image";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
 import {
+  ORDER_NOTA_MAX_FILE_SIZE,
+  ORDER_NOTA_MIME_TYPES,
   ORDER_STATUS_LABEL,
-  TUKANG_RUSDI,
   acceptOrder,
   formatOrderDate,
+  formatOrderSchedule,
   formatRupiah,
+  getDateKeyInJakarta,
+  parseOrderSchedule,
   submitHandover,
+  uploadOrderNotaPhoto,
   updateOrderWork,
   useOrders,
   type OrderChecklistItem,
@@ -17,12 +23,11 @@ import {
   type OrderStatus,
   type ServiceOrder,
 } from "./order-store";
+import type { AuthSession } from "./auth";
 import {
   requestWithdrawal,
-  updateWithdrawalStatus,
   useWallet,
   useWithdrawals,
-  type WithdrawalStatus,
 } from "./wallet-store";
 
 type TukangView = "dashboard" | "pesanan" | "aktif" | "detail" | "riwayat" | "profil";
@@ -79,9 +84,76 @@ function createNotaId() {
   return `NOTA-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
 }
 
+function createWithdrawKey() {
+  return `WD-KEY-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+type CalendarOrder = { order: ServiceOrder; dateKey: string; timeKey?: string };
+
+const CALENDAR_MONTH_NAMES = [
+  "Januari",
+  "Februari",
+  "Maret",
+  "April",
+  "Mei",
+  "Juni",
+  "Juli",
+  "Agustus",
+  "September",
+  "Oktober",
+  "November",
+  "Desember",
+];
+
+function calendarPad(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function formatCalendarDateKey(year: number, month: number, day: number): string {
+  return `${year}-${calendarPad(month)}-${calendarPad(day)}`;
+}
+
+function addDaysToDateKey(dateKey: string, days: number): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day + days, 12));
+  return formatCalendarDateKey(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
+function startOfWeekKey(dateKey: string): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const weekday = new Date(Date.UTC(year, month - 1, day, 12)).getUTCDay();
+  return addDaysToDateKey(dateKey, -((weekday + 6) % 7));
+}
+
+function shiftMonthDateKey(dateKey: string, months: number): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const shiftedTotal = year * 12 + (month - 1) + months;
+  const shiftedYear = Math.floor(shiftedTotal / 12);
+  const shiftedMonth = (shiftedTotal % 12) + 1;
+  const maxDay = new Date(Date.UTC(shiftedYear, shiftedMonth, 0, 12)).getUTCDate();
+  return formatCalendarDateKey(shiftedYear, shiftedMonth, Math.min(day, maxDay));
+}
+
+function formatCalendarMonthYear(dateKey: string): string {
+  const [year, month] = dateKey.split("-").map(Number);
+  return `${CALENDAR_MONTH_NAMES[month - 1]} ${year}`;
+}
+
+function calendarSortKey(item: CalendarOrder): string {
+  return `${item.dateKey}T${item.timeKey ?? "00:00"}`;
+}
+
+function validateNotaFile(file: File): string {
+  if (!ORDER_NOTA_MIME_TYPES.includes(file.type)) return "Format file harus JPG, PNG, atau WebP.";
+  if (file.size === 0) return "File nota kosong.";
+  if (file.size > ORDER_NOTA_MAX_FILE_SIZE) return "Ukuran file maksimal 5 MB.";
+  return "";
+}
+
 
 interface DashboardTukangProps {
   onNavigate: (path: AppRoute) => void;
+  user: AuthSession;
   view?: TukangView;
   selectedOrderId?: string | null;
   returnPath?: AppRoute | null;
@@ -190,6 +262,7 @@ function PageHeader({
 
 export default function DashboardTukang({
   onNavigate,
+  user,
   view = "dashboard",
   selectedOrderId = null,
   returnPath = null,
@@ -201,31 +274,37 @@ export default function DashboardTukang({
   onRiwayatTabChange,
   onBackFromDetail,
 }: DashboardTukangProps) {
+  const tukang = { id: user.id, name: user.name };
   const [active, setActive] = useState(true);
   const { orders, refresh } = useOrders();
-  const wallet = useWallet(orders, TUKANG_RUSDI.id);
+  const wallet = useWallet(orders, tukang.id);
   const withdrawals = useWithdrawals();
   const [checklistOverrides, setChecklistOverrides] = useState<Record<string, JobAktif["checklist"]>>({});
   const [selectedAktifId, setSelectedAktifId] = useState(
     selectedOrderId ??
       orders.find(
         (order) =>
-          order.tukangId === TUKANG_RUSDI.id &&
+          order.tukangId === tukang.id &&
           (order.status === "DITERIMA" ||
             order.status === "DALAM_PENGERJAAN" ||
-            order.status === "MENUNGGU_SERAH_TERIMA" ||
-            order.status === "SELESAI"),
+            order.status === "MENUNGGU_SERAH_TERIMA"),
       )?.id ??
       "",
   );
   const [aktifTab, setAktifTab] = useState<AktifTab>(initialTab === "jadwal" ? "jadwal" : "tindakan");
   const [riwayatTab, setRiwayatTab] = useState<RiwayatTab>(initialTab === "dompet" ? "dompet" : "proyek");
-  const [nota, setNota] = useState({ nama: "", harga: "", foto: "" });
+  const [nota, setNota] = useState({ nama: "", harga: "" });
+  const [notaFile, setNotaFile] = useState<File | null>(null);
+  const [notaPreview, setNotaPreview] = useState("");
   const [notasByJob, setNotasByJob] = useState<Record<string, OrderMaterialNota[]>>({});
   const [workError, setWorkError] = useState("");
   const [workSuccess, setWorkSuccess] = useState("");
   const [savingWork, setSavingWork] = useState("");
   const [submittingHandover, setSubmittingHandover] = useState("");
+  const [calendarWeekStartKey, setCalendarWeekStartKey] = useState<string | null>(null);
+  const [calendarTodayKey, setCalendarTodayKey] = useState<string | null>(null);
+  const notaFileInputRef = useRef<HTMLInputElement | null>(null);
+  const notaSubmitLock = useRef(false);
   const [handoverModalJob, setHandoverModalJob] = useState<JobAktif | null>(null);
   const [incompleteModal, setIncompleteModal] = useState<{
     jobId: string;
@@ -246,35 +325,50 @@ export default function DashboardTukang({
   const [acceptError, setAcceptError] = useState("");
   const [acceptingId, setAcceptingId] = useState("");
 
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const today = getDateKeyInJakarta();
+      setCalendarTodayKey(today);
+      setCalendarWeekStartKey(startOfWeekKey(today));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (notaPreview) URL.revokeObjectURL(notaPreview);
+    };
+  }, [notaPreview]);
+
   const jobsMasuk: JobMasuk[] = orders
     .filter(
       (order) =>
         (order.status === "MENUNGGU_TUKANG" && !order.tukangId) ||
-        (order.status === "DITERIMA" && order.tukangId === TUKANG_RUSDI.id),
+        (order.status === "DITERIMA" && order.tukangId === tukang.id),
     )
-    .map((order) => {
-      const parts = order.schedule.split(" ");
-      return {
-        id: order.id,
-        pelanggan: order.customerName,
-        kategori: order.categoryLabel,
-        alamat: order.address,
-        tanggal: parts[0] || formatOrderDate(order.createdAt),
-        jam: parts.slice(1).join(" ") || "Menunggu penjadwalan",
-        statusLabel: ORDER_STATUS_LABEL[order.status],
-        total: formatRupiah(order.totalCost),
-        accepted: order.status !== "MENUNGGU_TUKANG",
-      };
-    });
+    .map((order) => ({
+      id: order.id,
+      pelanggan: order.customerName,
+      kategori: order.categoryLabel,
+      alamat: order.address,
+      tanggal: formatOrderSchedule(order.schedule),
+      jam: "",
+      statusLabel: ORDER_STATUS_LABEL[order.status],
+      total: formatRupiah(order.totalCost),
+      accepted: order.status !== "MENUNGGU_TUKANG",
+    }));
 
   const jobsAktif: JobAktif[] = orders
     .filter(
       (order) =>
-        order.tukangId === TUKANG_RUSDI.id &&
+        order.tukangId === tukang.id &&
         (order.status === "DITERIMA" ||
           order.status === "DALAM_PENGERJAAN" ||
-          order.status === "MENUNGGU_SERAH_TERIMA" ||
-          order.status === "SELESAI"),
+          order.status === "MENUNGGU_SERAH_TERIMA"),
     )
     .map((order) => ({
       id: order.id,
@@ -282,7 +376,7 @@ export default function DashboardTukang({
       telepon: "-",
       kategori: order.categoryLabel,
       alamat: order.address,
-      jadwal: order.schedule,
+      jadwal: formatOrderSchedule(order.schedule),
       status: toAktifStatus(order.status),
       statusRaw: order.status,
       checklist: order.checklist?.length
@@ -295,12 +389,30 @@ export default function DashboardTukang({
   const selectedAktif = jobsAktif.find((job) => job.id === selectedAktifId) ?? null;
   const detailOrder: ServiceOrder | null = orders.find((order) => order.id === selectedOrderId) ?? null;
   const detailVisible =
-    detailOrder && (!detailOrder.tukangId || detailOrder.tukangId === TUKANG_RUSDI.id);
+    detailOrder && (!detailOrder.tukangId || detailOrder.tukangId === tukang.id);
+
+  const calendarScheduledOrders: CalendarOrder[] = orders.flatMap((order) => {
+    if (order.tukangId !== tukang.id) return [];
+    if (order.status === "SELESAI" || order.status === "DIBATALKAN") return [];
+    const schedule = parseOrderSchedule(order.schedule);
+    if (!schedule) return [];
+    return [{ order, dateKey: schedule.dateKey, timeKey: schedule.timeKey }];
+  });
+  calendarScheduledOrders.sort((left, right) => calendarSortKey(left).localeCompare(calendarSortKey(right)));
+
+  const todayKey = calendarTodayKey ?? getDateKeyInJakarta();
+  const calendarWeekDays = calendarWeekStartKey
+    ? Array.from({ length: 7 }, (_, index) => addDaysToDateKey(calendarWeekStartKey, index))
+    : [];
+  const upcomingAgenda = calendarTodayKey
+    ? calendarScheduledOrders.filter((item) => item.dateKey >= todayKey)
+    : [];
+  const calendarEventsForDay = (dateKey: string) => calendarScheduledOrders.filter((item) => item.dateKey === dateKey);
 
   const riwayatRows: RiwayatProyek[] = orders
     .filter(
       (order) =>
-        order.tukangId === TUKANG_RUSDI.id &&
+        order.tukangId === tukang.id &&
         (order.status === "SELESAI" || order.status === "DIBATALKAN"),
     )
     .map((order) => {
@@ -331,7 +443,7 @@ export default function DashboardTukang({
       tipe: "masuk" as const,
     })),
     ...withdrawals
-      .filter((item) => item.tukangId === TUKANG_RUSDI.id)
+      .filter((item) => item.tukangId === tukang.id)
       .map((item) => ({
         id: item.id,
         tanggal: formatOrderDate(item.updatedAt),
@@ -353,7 +465,7 @@ export default function DashboardTukang({
     setAcceptingId(id);
     setAcceptError("");
     try {
-      const result = await acceptOrder(id, TUKANG_RUSDI);
+      const result = await acceptOrder(id, tukang);
       if (!result.ok) {
         setAcceptError(result.reason);
         return;
@@ -372,15 +484,15 @@ export default function DashboardTukang({
     setWorkSuccess("");
     setSavingWork(job.id);
     try {
-      const result = await updateOrderWork(job.id, TUKANG_RUSDI, { checklist, notas });
+      const result = await updateOrderWork(job.id, tukang, { checklist, notas });
       if (!result.ok) {
         setWorkError(result.reason);
         return false;
       }
       refresh();
       return true;
-    } catch {
-      setWorkError("Gagal menyimpan progres pekerjaan. Silakan coba lagi.");
+    } catch (error) {
+      setWorkError(error instanceof Error ? error.message : "Gagal menyimpan progres pekerjaan. Silakan coba lagi.");
       return false;
     } finally {
       setSavingWork("");
@@ -397,31 +509,91 @@ export default function DashboardTukang({
     await persistWork(job, next, job.notas);
   };
 
+  const handleNotaFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    setWorkSuccess("");
+    if (!file) {
+      setNotaFile(null);
+      setNotaPreview("");
+      return;
+    }
+    const fileError = validateNotaFile(file);
+    if (fileError) {
+      setNotaFile(null);
+      setNotaPreview("");
+      setWorkError(fileError);
+      e.target.value = "";
+      return;
+    }
+    setWorkError("");
+    setNotaFile(file);
+    setNotaPreview(URL.createObjectURL(file));
+  };
+
+  const removeNotaFile = () => {
+    setNotaFile(null);
+    setNotaPreview("");
+    if (notaFileInputRef.current) notaFileInputRef.current.value = "";
+  };
+
   const submitNota = async (e: React.FormEvent) => {
     e.preventDefault();
     const job = selectedAktif;
-    if (!job || savingWork) return;
+    if (!job || savingWork || notaSubmitLock.current) return;
+
+    setWorkError("");
+    setWorkSuccess("");
+
+    if (!notaFile) {
+      setWorkError("Pilih foto nota terlebih dahulu.");
+      return;
+    }
+    const fileError = validateNotaFile(notaFile);
+    if (fileError) {
+      setWorkError(fileError);
+      return;
+    }
+
     const nama = nota.nama.trim();
     const harga = Number(nota.harga.replace(/[^\d]/g, ""));
     if (!nama || !Number.isFinite(harga) || harga <= 0) {
       setWorkError("Nama komponen dan harga nota wajib diisi dengan benar.");
       return;
     }
-    const nextNotas: OrderMaterialNota[] = [
-      ...job.notas,
-      {
-        id: createNotaId(),
-        nama,
-        harga,
-        foto: nota.foto || undefined,
-        createdAt: new Date().toISOString(),
-      },
-    ];
-    setNotasByJob((prev) => ({ ...prev, [job.id]: nextNotas }));
-    const saved = await persistWork(job, job.checklist, nextNotas);
-    if (saved) {
-      setNota({ nama: "", harga: "", foto: "" });
-      setWorkSuccess("Nota material berhasil diajukan dan tersimpan pada pesanan.");
+
+    notaSubmitLock.current = true;
+    try {
+      const notaId = createNotaId();
+      const uploadResult = await uploadOrderNotaPhoto(job.id, notaId, notaFile);
+      if (!uploadResult.ok) {
+        setWorkError(uploadResult.reason);
+        return;
+      }
+
+      const nextNotas: OrderMaterialNota[] = [
+        ...job.notas,
+        {
+          id: notaId,
+          nama,
+          harga,
+          foto: uploadResult.path,
+          namaFile: notaFile.name,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      setNotasByJob((prev) => ({ ...prev, [job.id]: nextNotas }));
+      const saved = await persistWork(job, job.checklist, nextNotas);
+      if (saved) {
+        setNota({ nama: "", harga: "" });
+        setNotaFile(null);
+        setNotaPreview("");
+        if (notaFileInputRef.current) notaFileInputRef.current.value = "";
+        setWorkSuccess("Nota berhasil dikirim ke pelanggan.");
+      }
+    } catch (error) {
+      setWorkError(error instanceof Error ? error.message : "Gagal mengirim nota. Silakan coba lagi.");
+    } finally {
+      notaSubmitLock.current = false;
     }
   };
 
@@ -445,7 +617,7 @@ export default function DashboardTukang({
     setWorkSuccess("");
     setSubmittingHandover(job.id);
     try {
-      const result = await submitHandover(job.id, TUKANG_RUSDI, {
+      const result = await submitHandover(job.id, tukang, {
         checklist: job.checklist,
         notas: job.notas,
       });
@@ -507,13 +679,13 @@ export default function DashboardTukang({
     }
     if (withdrawing) return;
     if (!withdrawKeyRef.current) {
-      withdrawKeyRef.current = `WD-KEY-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      withdrawKeyRef.current = createWithdrawKey();
     }
 
     setWithdrawing(true);
     try {
       const result = await requestWithdrawal({
-        tukangId: TUKANG_RUSDI.id,
+        tukangId: tukang.id,
         amount,
         account,
         earnings: wallet.earnings,
@@ -539,20 +711,6 @@ export default function DashboardTukang({
     }
   };
 
-  const changeWithdrawalStatus = async (id: string, status: "DISETUJUI" | "DITOLAK") => {
-    const result = await updateWithdrawalStatus(id, status, TUKANG_RUSDI.id);
-    if (!result.ok) {
-      setWithdrawError(result.reason);
-      return;
-    }
-    setWithdrawSuccess(
-      status === "DITOLAK"
-        ? `Penarikan ${id} ditolak. Saldo dikembalikan ke tersedia.`
-        : `Penarikan ${id} disetujui dan dihitung sebagai penarikan berhasil.`,
-    );
-  };
-
-
   const statusBadge = (job: Pick<JobAktif, "status" | "statusRaw">) => {
     if (job.statusRaw === "SELESAI") {
       return <span className="inline-flex rounded-full bg-primary/10 px-2.5 py-1 text-[11px] font-semibold text-primary">Selesai</span>;
@@ -566,21 +724,22 @@ export default function DashboardTukang({
     return <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-semibold ${cls}`}>{job.status}</span>;
   };
 
-  const withdrawalBadge = (status: WithdrawalStatus) => {
+  const withdrawalBadge = (status: "MENUNGGU" | "DISETUJUI" | "DITOLAK") => {
     const cls =
       status === "DISETUJUI"
         ? "bg-hijau-muda text-primary-strong"
         : status === "DITOLAK"
           ? "bg-red-50 text-error"
           : "bg-kuning-lembut text-warning";
-    return <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-semibold ${cls}`}>{status}</span>;
+    const label = status === "MENUNGGU" ? "MENUNGGU PERSETUJUAN ADMIN" : status;
+    return <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-semibold ${cls}`}>{label}</span>;
   };
 
 
   const renderDashboard = () => {
     const masuk = jobsMasuk.filter((j) => !j.accepted).length;
     const diproses = jobsAktif.length;
-    const selesai = orders.filter((order) => order.tukangId === TUKANG_RUSDI.id && order.status === "SELESAI").length;
+    const selesai = orders.filter((order) => order.tukangId === tukang.id && order.status === "SELESAI").length;
     return (
       <div className="mx-auto w-full max-w-[1400px] space-y-6 p-4 sm:p-6 lg:p-8 animate-fade-in">
         <PageHeader
@@ -712,10 +871,10 @@ export default function DashboardTukang({
                       <p className="font-medium text-on-surface">{job.kategori}</p>
                       <p className="mt-1 max-w-xs text-[12px] leading-relaxed text-on-surface-variant">{job.alamat}</p>
                     </td>
-                    <td className="px-5 py-4 align-top text-[13px] text-on-surface-variant">
-                      <p className="font-medium text-on-surface">{job.tanggal}</p>
-                      <p>{job.jam}</p>
-                    </td>
+                            <td className="px-5 py-4 align-top text-[13px] text-on-surface-variant">
+                              <p className="font-medium text-on-surface">{job.tanggal}</p>
+                              {job.jam ? <p>{job.jam}</p> : null}
+                            </td>
                     <td className="px-5 py-4 align-top">
                       <div className="flex justify-end gap-2">
                         <button type="button" onClick={() => onOpenOrderDetail(job.id, "/tukang-pesanan")} className="rounded-lg border border-outline-variant/70 px-3 py-2 text-[12px] font-semibold text-on-surface hover:bg-surface-low">Detail</button>
@@ -842,7 +1001,8 @@ export default function DashboardTukang({
             </div>
 
             <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-              <p className="mb-2 text-[13px] font-semibold text-on-surface">Pengajuan Nota Material / Suku Cadang</p>
+              <p className="mb-1 text-[13px] font-semibold text-on-surface">Kirim Foto Nota</p>
+              <p className="mb-3 text-body-sm text-on-surface-variant">Unggah foto nota atau bukti pembelian material yang berkaitan dengan pekerjaan ini.</p>
               <form onSubmit={submitNota} className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <label className="text-body-sm">
                   <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nama Komponen</span>
@@ -853,12 +1013,30 @@ export default function DashboardTukang({
                   <input value={nota.harga} onChange={(e) => setNota((p) => ({ ...p, harga: e.target.value }))} className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" placeholder="Contoh: 45000" />
                 </label>
                 <label className="text-body-sm md:col-span-2">
-                  <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Upload Foto Struk</span>
-                  <input type="file" accept="image/*" onChange={(e) => setNota((p) => ({ ...p, foto: e.target.files?.[0]?.name ?? "" }))} className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm" />
-                  {nota.foto ? <span className="mt-1 block text-label-sm text-on-surface-variant">File: {nota.foto}</span> : null}
+                  <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Pilih foto nota</span>
+                  <input
+                    ref={notaFileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleNotaFileChange}
+                    className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm"
+                  />
+                  <span className="mt-1 block text-label-sm text-on-surface-variant">Format JPG, PNG, atau WebP. Ukuran maksimal 5 MB.</span>
+                  {notaFile ? <span className="mt-1 block text-label-sm text-on-surface-variant">File: {notaFile.name}</span> : null}
+                  {notaPreview ? (
+                    <Image src={notaPreview} alt="Preview foto nota" width={600} height={400} unoptimized className="mt-2 max-h-52 w-auto rounded-xl border border-outline-variant/60 object-contain" />
+                  ) : null}
                 </label>
+                {notaFile ? (
+                  <div className="md:col-span-2">
+                    <button type="button" onClick={removeNotaFile} className="border border-outline-variant/70 px-3 py-2 text-label-sm font-semibold text-on-surface-variant">Hapus pilihan</button>
+                  </div>
+                ) : null}
                 <div className="md:col-span-2 flex flex-wrap gap-2">
-                  <button type="submit" disabled={Boolean(savingWork)} className="border border-outline-variant/70 bg-primary px-4 py-2 text-label-sm font-bold uppercase text-on-primary shadow-sm disabled:cursor-not-allowed disabled:opacity-60">Ajukan Nota</button>
+                  <button type="submit" disabled={Boolean(savingWork)} className="border border-outline-variant/70 bg-primary px-4 py-2 text-label-sm font-bold uppercase text-on-primary shadow-sm disabled:cursor-not-allowed disabled:opacity-60">{savingWork ? "Mengirim..." : "Kirim Nota ke Pelanggan"}</button>
+                  {notaFile ? (
+                    <button type="button" onClick={() => { if (notaFileInputRef.current) notaFileInputRef.current.click(); }} className="border border-outline-variant/70 px-4 py-2 text-label-sm font-bold uppercase text-on-surface-variant">Ganti file</button>
+                  ) : null}
                   <span className="self-center text-label-sm text-on-surface-variant">Nota tersimpan pada pesanan dan dapat dilihat pelanggan.</span>
                 </div>
               </form>
@@ -866,7 +1044,7 @@ export default function DashboardTukang({
                 <div className="mt-3 border-t border-primary-strong/30 pt-2">
                   <p className="mb-1 text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nota diajukan:</p>
                   <ul className="space-y-1 text-body-sm">
-                    {activeJob.notas.map((n) => <li key={n.id} className="border border-primary-strong/20 bg-surface-low px-2 py-1">{n.nama} — {formatRp(n.harga)} {n.foto ? `(Struk: ${n.foto})` : ""}</li>)}
+                    {activeJob.notas.map((n) => <li key={n.id} className="border border-primary-strong/20 bg-surface-low px-2 py-1">{n.nama} — {formatRp(n.harga)} {n.foto ? `(Struk: ${n.namaFile ?? n.foto})` : ""}</li>)}
                   </ul>
                 </div>
               ) : null}
@@ -890,34 +1068,49 @@ export default function DashboardTukang({
       ) : (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           <div className="xl:col-span-8 border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-            <div className="mb-3 flex items-center justify-between border-b border-primary-strong/30 pb-2">
-              <p className="text-[13px] font-semibold text-on-surface">Kalender Mingguan</p>
-              <span className="text-label-sm text-on-surface-variant">Oktober 2023 - Minggu 4</span>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-primary-strong/30 pb-2">
+              <div>
+                <p className="text-[13px] font-semibold text-on-surface">Kalender Mingguan</p>
+                <p className="text-label-sm text-on-surface-variant">{calendarWeekStartKey ? formatCalendarMonthYear(addDaysToDateKey(calendarWeekStartKey, 3)) : ""}</p>
+              </div>
+              <div className="flex flex-wrap justify-end gap-1">
+                <button type="button" aria-label="Bulan sebelumnya" disabled={!calendarWeekStartKey} onClick={() => { if (!calendarWeekStartKey) return; setCalendarWeekStartKey(startOfWeekKey(shiftMonthDateKey(addDaysToDateKey(calendarWeekStartKey, 3), -1))); }} className="border border-outline-variant/70 px-2 py-1 text-label-sm text-on-surface-variant disabled:opacity-50">Bulan sebelumnya</button>
+                <button type="button" aria-label="Minggu sebelumnya" disabled={!calendarWeekStartKey} onClick={() => { if (!calendarWeekStartKey) return; setCalendarWeekStartKey(addDaysToDateKey(calendarWeekStartKey, -7)); }} className="border border-outline-variant/70 px-2 py-1 text-label-sm text-on-surface-variant disabled:opacity-50">Minggu sebelumnya</button>
+                <button type="button" onClick={() => { const today = getDateKeyInJakarta(); setCalendarTodayKey(today); setCalendarWeekStartKey(startOfWeekKey(today)); }} className="border border-outline-variant/70 px-2 py-1 text-label-sm font-semibold text-primary-strong">Hari ini</button>
+                <button type="button" aria-label="Minggu berikutnya" disabled={!calendarWeekStartKey} onClick={() => { if (!calendarWeekStartKey) return; setCalendarWeekStartKey(addDaysToDateKey(calendarWeekStartKey, 7)); }} className="border border-outline-variant/70 px-2 py-1 text-label-sm text-on-surface-variant disabled:opacity-50">Minggu berikutnya</button>
+                <button type="button" aria-label="Bulan berikutnya" disabled={!calendarWeekStartKey} onClick={() => { if (!calendarWeekStartKey) return; setCalendarWeekStartKey(startOfWeekKey(shiftMonthDateKey(addDaysToDateKey(calendarWeekStartKey, 3), 1))); }} className="border border-outline-variant/70 px-2 py-1 text-label-sm text-on-surface-variant disabled:opacity-50">Bulan berikutnya</button>
+              </div>
             </div>
             <div className="grid grid-cols-7 gap-1 text-center text-label-sm">
               {["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"].map((d) => <div key={d} className="border border-primary-strong bg-surface-low py-1 font-bold text-primary-strong">{d}</div>)}
-              {Array.from({ length: 7 }, (_, i) => 23 + i).map((d) => {
-                const hasJob = d === 25 || d === 26;
+              {calendarWeekStartKey ? calendarWeekDays.map((dayKey) => {
+                const dayEvents = calendarEventsForDay(dayKey);
+                const isToday = dayKey === todayKey;
                 return (
-                  <div key={d} className={`min-h-20 border border-primary-strong/40 p-1 text-left ${hasJob ? "bg-hijau-muda" : "bg-surface-lowest"}`}>
-                    <span className="text-[12px] font-semibold text-primary">{d}</span>
-                    {d === 25 ? <div className="mt-1 border border-primary-strong bg-primary px-1 text-[10px] font-bold text-on-primary">09:30 Pipa</div> : null}
-                    {d === 25 ? <div className="mt-1 border border-primary-strong bg-accent px-1 text-[10px] font-bold text-on-surface">13:00 Listrik</div> : null}
-                    {d === 26 ? <div className="mt-1 border border-primary-strong bg-surface-low px-1 text-[10px] font-bold text-primary-strong">09:00 Survei</div> : null}
+                  <div key={dayKey} aria-current={isToday ? "date" : undefined} className={`min-h-20 border border-primary-strong/40 p-1 text-left ${dayEvents.length ? "bg-hijau-muda" : "bg-surface-lowest"} ${isToday ? "ring-2 ring-primary" : ""}`}>
+                    <span className="text-[12px] font-semibold text-primary">{Number(dayKey.slice(8, 10))}</span>
+                    {isToday ? <span className="ml-1 text-[10px] font-semibold text-primary-strong">Hari ini</span> : null}
+                    {dayEvents.map((event) => (
+                      <div key={event.order.id} title={formatOrderSchedule(event.order.schedule)} className="mt-1 truncate border border-primary-strong bg-primary px-1 text-[10px] font-bold text-on-primary">
+                        {event.timeKey ? `${event.timeKey.replace(":", ".")} ` : ""}{event.order.categoryLabel}
+                      </div>
+                    ))}
                   </div>
                 );
-              })}
+              }) : <div className="col-span-7 py-8 text-center text-label-sm text-on-surface-variant">Memuat kalender...</div>}
             </div>
           </div>
           <div className="xl:col-span-4 space-y-4">
             <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
               <p className="mb-2 text-[13px] font-semibold text-on-surface">Agenda Terdekat</p>
               <div className="space-y-2 text-body-sm">
-                {[{ t: "25 Okt 09:30", j: "Pipa & Saluran Air", s: "Disepakati" }, { t: "25 Okt 13:00", j: "Perbaikan Listrik", s: "Disepakati" }, { t: "26 Okt 09:00", j: "Survei Atap Bocor", s: "Menunggu Konfirmasi" }].map((a, i) => (
-                  <div key={i} className="border border-primary-strong/30 bg-surface-low p-2">
-                    <p className="text-[12px] font-semibold text-primary">{a.t}</p>
-                    <p>{a.j}</p>
-                    <span className="mt-1 inline-block border border-primary-strong bg-surface-lowest px-1 text-label-sm uppercase">{a.s}</span>
+                {upcomingAgenda.length === 0 ? (
+                  <p className="border border-dashed border-primary-strong/50 bg-surface-low p-3 text-on-surface-variant">Belum ada jadwal pekerjaan.</p>
+                ) : upcomingAgenda.map((agenda) => (
+                  <div key={agenda.order.id} className="border border-primary-strong/30 bg-surface-low p-2">
+                    <p className="text-[12px] font-semibold text-primary">{formatOrderSchedule(agenda.order.schedule)}</p>
+                    <p>{agenda.order.categoryLabel}</p>
+                    <span className="mt-1 inline-block border border-primary-strong bg-surface-lowest px-1 text-label-sm uppercase">{ORDER_STATUS_LABEL[agenda.order.status]}</span>
                   </div>
                 ))}
               </div>
@@ -1123,7 +1316,7 @@ export default function DashboardTukang({
                     </label>
                     <label className="block text-body-sm">
                       <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nama Pemilik</span>
-                      <input value={withdraw.customName} onChange={(e) => setWithdraw((p) => ({ ...p, customName: e.target.value }))} placeholder="Contoh: Rusdi" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
+                      <input value={withdraw.customName} onChange={(e) => setWithdraw((p) => ({ ...p, customName: e.target.value }))} placeholder="Contoh: Budi Santoso" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
                     </label>
                   </div>
                 ) : null}
@@ -1156,9 +1349,9 @@ export default function DashboardTukang({
             <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
               <p className="mb-2 text-[13px] font-semibold text-on-surface">Riwayat Pengajuan Penarikan</p>
               <div className="space-y-2">
-                {withdrawals.filter((item) => item.tukangId === TUKANG_RUSDI.id).length ? (
+                {withdrawals.filter((item) => item.tukangId === tukang.id).length ? (
                   withdrawals
-                    .filter((item) => item.tukangId === TUKANG_RUSDI.id)
+                    .filter((item) => item.tukangId === tukang.id)
                     .map((item) => (
                       <div key={item.id} className="border border-primary-strong/30 bg-surface-low p-3 text-body-sm">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1169,10 +1362,7 @@ export default function DashboardTukang({
                           {withdrawalBadge(item.status)}
                         </div>
                         {item.status === "MENUNGGU" ? (
-                          <div className="mt-2 flex flex-wrap gap-2">
-                            <button type="button" onClick={() => changeWithdrawalStatus(item.id, "DISETUJUI")} className="border border-outline-variant/70 bg-primary px-3 py-2 text-[12px] font-semibold text-on-primary rounded-lg shadow-sm">Setujui</button>
-                            <button type="button" onClick={() => changeWithdrawalStatus(item.id, "DITOLAK")} className="border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-[12px] font-semibold text-on-surface rounded-lg border border-outline-variant/70 shadow-sm">Tolak</button>
-                          </div>
+                          <p className="mt-2 text-[12px] text-on-surface-variant">Menunggu persetujuan admin.</p>
                         ) : null}
                       </div>
                     ))
@@ -1248,7 +1438,7 @@ export default function DashboardTukang({
           </div>
           <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 text-body-sm">
             <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Pelanggan</p><p className="font-semibold text-primary-strong">{detailOrder.customerName}</p></div>
-            <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Jadwal</p><p className="font-semibold text-primary-strong">{detailOrder.schedule}</p></div>
+            <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Jadwal</p><p className="font-semibold text-primary-strong">{formatOrderSchedule(detailOrder.schedule)}</p></div>
             <div className="border border-primary-strong/30 bg-surface-low p-2 md:col-span-2"><p className="text-label-sm text-on-surface-variant">Alamat</p><p className="font-semibold text-primary-strong">{detailOrder.address}</p></div>
             <div className="border border-primary-strong/30 bg-surface-low p-2 md:col-span-2"><p className="text-label-sm text-on-surface-variant">Deskripsi</p><p className="font-semibold text-primary-strong">{detailOrder.description}</p></div>
             <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Tukang Ditugaskan</p><p className="font-semibold text-primary-strong">{detailOrder.tukangName ?? "Belum ditugaskan"}</p></div>
@@ -1278,7 +1468,11 @@ export default function DashboardTukang({
                 {acceptingId === detailOrder.id ? "Menerima..." : "Terima Pesanan"}
               </button>
             ) : null}
-            {detailOrder.status === "DITERIMA" || detailOrder.status === "DALAM_PENGERJAAN" || detailOrder.status === "MENUNGGU_SERAH_TERIMA" || detailOrder.status === "SELESAI" ? (
+            {detailOrder.status === "SELESAI" ? (
+              <button type="button" onClick={() => onSelectOrder(detailOrder.id, "/tukang-riwayat", "proyek")} className="border border-outline-variant/70 bg-surface-lowest px-4 py-2 text-[13px] font-semibold text-on-surface shadow-sm">
+                Buka Riwayat
+              </button>
+            ) : detailOrder.status === "DITERIMA" || detailOrder.status === "DALAM_PENGERJAAN" || detailOrder.status === "MENUNGGU_SERAH_TERIMA" ? (
               <button type="button" onClick={() => onSelectOrder(detailOrder.id, "/tukang-aktif", "tindakan")} className="border border-outline-variant/70 bg-surface-lowest px-4 py-2 text-[13px] font-semibold text-on-surface shadow-sm">
                 Buka Pekerjaan Aktif
               </button>
@@ -1303,8 +1497,8 @@ export default function DashboardTukang({
             <div className="mb-3 flex items-center gap-3">
               <div className="flex h-16 w-16 items-center justify-center rounded-full bg-primary text-on-primary"><span className="material-symbols-outlined text-[32px]">construction</span></div>
               <div>
-                <p className="text-headline-sm text-primary-strong">Bpk. Tukang Handal</p>
-                <p className="text-label-sm text-on-surface-variant">ID: #TK-8812 • Mitra Terverifikasi</p>
+                <p className="text-headline-sm text-primary-strong">{user.name}</p>
+                <p className="text-label-sm text-on-surface-variant">ID: {user.id.slice(0, 8)} • Mitra Terverifikasi</p>
               </div>
             </div>
             <div className="space-y-2 text-body-sm">
@@ -1327,8 +1521,8 @@ export default function DashboardTukang({
           <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
             <p className="mb-2 text-[13px] font-semibold text-on-surface">Biodata Mitra</p>
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-body-sm">
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Nama Lengkap</p><p className="font-semibold">Bpk. Tukang Handal</p></div>
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Email</p><p className="font-semibold">tukang.handal@tukango.id</p></div>
+              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Nama Lengkap</p><p className="font-semibold">{user.name}</p></div>
+              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Email</p><p className="font-semibold">{user.email}</p></div>
               <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">No. Telepon</p><p className="font-semibold">0812-0000-8812</p></div>
               <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Bergabung</p><p className="font-semibold">Januari 2023</p></div>
             </div>
@@ -1377,7 +1571,7 @@ export default function DashboardTukang({
     <DashboardShell
       sections={SECTIONS}
       activeId={shellActiveId}
-      user={{ name: "Mitra Tukang Aktif", id: "ID: #TK-8812", icon: "construction" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "construction" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/tukang-profil")}
       profileActive={view === "profil"}

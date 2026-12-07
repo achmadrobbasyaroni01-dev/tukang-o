@@ -4,12 +4,12 @@ import { useState } from "react";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
 import {
-  CUSTOMER_AMBA,
   ORDER_STATUS_LABEL,
   formatOrderDate,
   useOrders,
   type OrderStatus,
 } from "./order-store";
+import type { AuthSession } from "./auth";
 
 interface Order {
   id: string;
@@ -55,14 +55,16 @@ function StatusBadge({ status, label }: { status: Order["status"]; label: string
 
 export default function PelangganDashboard({
   onNavigate,
+  user,
 }: {
   onNavigate: (path: AppRoute) => void;
+  user: AuthSession;
 }) {
   const [filter, setFilter] = useState<"semua" | "proses" | "menunggu">("semua");
   const { orders: sharedOrders } = useOrders();
 
   const orders: Order[] = sharedOrders
-    .filter((order) => order.customerId === CUSTOMER_AMBA.id)
+    .filter((order) => order.customerId === user.id)
     .map((order) => ({
       id: order.id,
       kategori: order.categoryLabel,
@@ -73,7 +75,7 @@ export default function PelangganDashboard({
       statusLabel: ORDER_STATUS_LABEL[order.status],
     }));
 
-  const filtered = orders.filter((order) => filter === "semua" || order.status === filter);
+  const filtered = orders.filter((order) => order.status !== "dibatalkan" && (filter === "semua" || order.status === filter));
   const countProses = orders.filter((order) => order.status === "proses").length;
   const countMenunggu = orders.filter((order) => order.status === "menunggu").length;
   const countSelesai = orders.filter((order) => order.status === "selesai").length;
@@ -82,7 +84,7 @@ export default function PelangganDashboard({
     <DashboardShell
       sections={SECTIONS}
       activeId="dashboard"
-      user={{ name: "Pengguna Aktif", id: "ID: #TK-9021", icon: "person" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "person" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/pelanggan-profil")}
     >

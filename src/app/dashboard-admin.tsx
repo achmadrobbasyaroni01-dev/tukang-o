@@ -1,15 +1,19 @@
 ﻿"use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
 import {
   ORDER_STATUS_LABEL,
   formatOrderDate,
+  formatOrderSchedule,
   formatRupiah,
   useOrders,
   type ServiceOrder,
 } from "./order-store";
+import { updateWithdrawalStatus, useWithdrawals, type WithdrawalStatus } from "./wallet-store";
+import type { AuthSession } from "./auth";
+import { createClient } from "@/lib/supabase/client";
 
 type AdminView = "dashboard" | "pengguna" | "verifikasi" | "pesanan" | "laporan" | "pengaturan";
 
@@ -26,11 +30,29 @@ const SECTIONS: NavSection[] = [
   },
 ];
 
-const STATS = [
-  { label: "Total Pelanggan", icon: "group", value: "1.482", note: "Konsumen aktif", accent: "bg-hijau-muda text-primary" },
-  { label: "Mitra Tukang", icon: "engineering", value: "348", note: "Mitra terverifikasi", accent: "bg-hijau-muda text-primary" },
-  { label: "Total Pesanan", icon: "assignment", value: "2.540", note: "Seluruh transaksi", accent: "bg-kuning-lembut text-on-surface" },
-  { label: "Perlu Perhatian", icon: "warning", value: "14", note: "Verifikasi pending", accent: "bg-kuning-lembut text-warning" },
+type ProfileRow = {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  phone?: string | null;
+  approval_status?: string;
+};
+
+type CategoryRow = {
+  id: number;
+  name: string;
+  label: string;
+  price_multiple?: number | null;
+  commission_rate?: number | null;
+  is_active?: boolean;
+};
+
+const FALLBACK_CATEGORIES: CategoryRow[] = [
+  { id: 1, name: "listrik", label: "Kelistrikan", price_multiple: 75000, commission_rate: 10, is_active: true },
+  { id: 2, name: "pipa", label: "Pipa & Saluran Air", price_multiple: 70000, commission_rate: 10, is_active: true },
+  { id: 3, name: "atap", label: "Perbaikan Atap", price_multiple: 80000, commission_rate: 12, is_active: true },
+  { id: 4, name: "cat", label: "Cat & Dinding", price_multiple: 65000, commission_rate: 10, is_active: true },
 ];
 
 const ACTIVITIES = [
@@ -38,32 +60,6 @@ const ACTIVITIES = [
   { id: "A2", text: "Pesanan #ORD-1092 diselesaikan oleh Slamet Riyadi", time: "20 menit lalu", tone: "success" },
   { id: "A3", text: "Pelanggan baru terdaftar: Bpk. Budi Santoso", time: "1 jam lalu", tone: "info" },
   { id: "A4", text: "Komplain pesanan #ORD-1085 menunggu tindak lanjut", time: "2 jam lalu", tone: "warning" },
-];
-
-
-const PELANGGAN = [
-  { id: "C-001", nama: "Bpk. Budi Santoso", email: "budi@mail.com", telepon: "0812-1111-2222", pesanan: 5, status: "Aktif" },
-  { id: "C-002", nama: "Ibu Ratna Dewi", email: "ratna@mail.com", telepon: "0813-3333-4444", pesanan: 2, status: "Aktif" },
-  { id: "C-003", nama: "Hendra Wijaya", email: "hendra@mail.com", telepon: "0812-5555-6666", pesanan: 1, status: "Nonaktif" },
-];
-
-const MITRA = [
-  { id: "T-001", nama: "Slamet Riyadi", keahlian: "Listrik", rating: "4.9", pekerjaan: 42, status: "Aktif" },
-  { id: "T-002", nama: "Ahmad Fauzi", keahlian: "Kayu & Kusen", rating: "4.7", pekerjaan: 28, status: "Aktif" },
-  { id: "T-003", nama: "Pak Joko", keahlian: "Pipa & Air", rating: "4.8", pekerjaan: 35, status: "Ditangguhkan" },
-];
-
-const VERIFIKASI = [
-  { id: "V-014", nama: "Ahmad Fauzi", nik: "3276********1122", keahlian: "Kayu & Kusen", wilayah: "Depok", tanggal: "25/10/2023", status: "Pending", dokumen: ["KTP", "SKCK", "Portofolio"] },
-  { id: "V-013", nama: "Rudi Hartono", nik: "3174********3344", keahlian: "Listrik", wilayah: "Jakarta Timur", tanggal: "24/10/2023", status: "Pending", dokumen: ["KTP", "Sertifikasi BNSP"] },
-  { id: "V-012", nama: "Dedi Supriyadi", nik: "3275********5566", keahlian: "Cat & Dinding", wilayah: "Bekasi", tanggal: "23/10/2023", status: "Ditinjau", dokumen: ["KTP", "Portofolio"] },
-];
-
-const KATEGORI = [
-  { id: "K-01", nama: "Instalasi Listrik", tarif: "Rp 75.000 / jam", komisi: "10%", status: "Aktif" },
-  { id: "K-02", nama: "Pipa & Saluran Air", tarif: "Rp 70.000 / jam", komisi: "10%", status: "Aktif" },
-  { id: "K-03", nama: "Perbaikan Atap", tarif: "Rp 80.000 / jam", komisi: "12%", status: "Aktif" },
-  { id: "K-04", nama: "Cat & Dinding", tarif: "Rp 65.000 / jam", komisi: "10%", status: "Nonaktif" },
 ];
 
 function StatusBadge({ status }: { status: string }) {
@@ -129,27 +125,237 @@ function Drawer({ open, title, onClose, children }: { open: boolean; title: stri
     </div>
   );
 }
-export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onNavigate: (path: AppRoute) => void; view?: AdminView }) {
+export default function DashboardAdmin({
+  onNavigate,
+  view = "dashboard",
+  user,
+}: {
+  onNavigate: (path: AppRoute) => void;
+  view?: AdminView;
+  user: AuthSession | null;
+}) {
   const [userTab, setUserTab] = useState<"pelanggan" | "mitra">("pelanggan");
   const [pesananTab, setPesananTab] = useState<"daftar" | "kategori">("daftar");
   const [selectedUser, setSelectedUser] = useState<Record<string, string | number> | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<ServiceOrder | null>(null);
-  const [verifikasiStatus, setVerifikasiStatus] = useState<Record<string, string>>({ "V-014": "Pending", "V-013": "Pending", "V-012": "Ditinjau" });
   const [periode, setPeriode] = useState("30 Hari Terakhir");
   const { orders } = useOrders();
+  const [profiles, setProfiles] = useState<ProfileRow[]>([]);
+  const [categories, setCategories] = useState<CategoryRow[]>(FALLBACK_CATEGORIES);
+  const withdrawals = useWithdrawals();
+  const [withdrawActionError, setWithdrawActionError] = useState("");
+  const [withdrawActionSuccess, setWithdrawActionSuccess] = useState("");
+  const [withdrawBusyId, setWithdrawBusyId] = useState<string | null>(null);
+  // State untuk pengelolaan persetujuan TUKANG
+  const [tukangRequests, setTukangRequests] = useState<ProfileRow[]>([]);
+  const [tukangRequestsLoading, setTukangRequestsLoading] = useState(false);
+  const [tukangRequestsError, setTukangRequestsError] = useState("");
+  const [tukangBusyId, setTukangBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const supabase = createClient();
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const { data } = await supabase
+          .from("profiles")
+          .select("id, email, full_name, role, phone");
+        if (!cancelled && Array.isArray(data)) {
+          setProfiles(data as ProfileRow[]);
+        }
+      } catch {
+        // biarkan kosong
+      }
+      try {
+        const { data } = await supabase
+          .from("categories")
+          .select("id, name, label, price_multiple, commission_rate, is_active");
+        if (!cancelled && Array.isArray(data) && data.length) {
+          setCategories(data as CategoryRow[]);
+        }
+      } catch {
+        // fallback kategori tetap berlaku
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Fetch permohonan TUKANG pending untuk verifikasi admin
+  useEffect(() => {
+    const supabase = createClient();
+    let cancelled = false;
+
+    void (async () => {
+      setTukangRequestsLoading(true);
+      setTukangRequestsError("");
+      try {
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("id, email, full_name, role, phone, approval_status")
+          .ilike("role", "tukang")
+          .eq("approval_status", "pending")
+          .order("created_at", { ascending: true });
+
+        if (!cancelled) {
+          if (error) throw new Error(error.message);
+          setTukangRequests(Array.isArray(data) ? (data as ProfileRow[]) : []);
+        }
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setTukangRequestsError(err instanceof Error ? err.message : "Gagal memuat permohonan tukang.");
+          setTukangRequests([]);
+        }
+      } finally {
+        if (!cancelled) setTukangRequestsLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Setujui permohonan TUKANG
+  const approveTukang = async (id: string) => {
+    if (tukangBusyId) return;
+    setTukangBusyId(id);
+    setTukangRequestsError("");
+    try {
+      const supabase = createClient();
+      const { error } = await supabase
+        .from("profiles")
+        .update({ approval_status: "approved" })
+        .eq("id", id)
+        .eq("role", "tukang");
+
+      if (error) throw new Error(error.message);
+
+      setTukangRequests((prev) => prev.filter((p) => p.id !== id));
+    } catch (err: unknown) {
+      setTukangRequestsError(err instanceof Error ? err.message : "Gagal menyetujui permohonan.");
+    } finally {
+      setTukangBusyId(null);
+    }
+  };
+
+  // Tolak permohonan TUKANG
+  const rejectTukang = async (id: string) => {
+    if (tukangBusyId) return;
+    setTukangBusyId(id);
+    setTukangRequestsError("");
+    try {
+      const supabase = createClient();
+      const { error } = await supabase
+        .from("profiles")
+        .update({ approval_status: "rejected" })
+        .eq("id", id)
+        .eq("role", "tukang");
+
+      if (error) throw new Error(error.message);
+
+      setTukangRequests((prev) => prev.filter((p) => p.id !== id));
+    } catch (err: unknown) {
+      setTukangRequestsError(err instanceof Error ? err.message : "Gagal menolak permohonan.");
+    } finally {
+      setTukangBusyId(null);
+    }
+  };
+
+  const pelangganRows = profiles
+    .filter((p) => String(p.role ?? "").toUpperCase() === "CLIENT")
+    .map((p) => ({
+      id: p.id.slice(0, 8),
+      nama: p.full_name || p.email,
+      email: p.email,
+      telepon: p.phone || "-",
+      pesanan: orders.filter((o) => o.customerId === p.id).length,
+      status: "Aktif",
+    }));
+
+  const mitraRows = profiles
+    .filter((p) => String(p.role ?? "").toUpperCase() === "TUKANG")
+    .map((p) => {
+      const mine = orders.filter((o) => o.tukangId === p.id);
+      const done = mine.filter((o) => o.status === "SELESAI");
+      const ratings = done.map((o) => o.review?.rating).filter((r): r is number => typeof r === "number");
+      const avg = ratings.length ? (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1) : "-";
+      const categoryLabels = [...new Set(done.map((o) => o.categoryLabel))];
+      return {
+        id: p.id.slice(0, 8),
+        nama: p.full_name || p.email,
+        keahlian: categoryLabels.slice(0, 2).join(", ") || "-",
+        rating: avg,
+        pekerjaan: done.length,
+        status: "Aktif",
+      };
+    });
+
+  const pendingWithdrawals = withdrawals.filter((item) => item.status === "MENUNGGU");
+  const tukangNameById = Object.fromEntries(mitraRows.map((m) => [m.id, m.nama] as const));
+  const stats = [
+    { label: "Total Pelanggan", icon: "group", value: String(pelangganRows.length), note: "Konsumen aktif", accent: "bg-hijau-muda text-primary" },
+    { label: "Mitra Tukang", icon: "engineering", value: String(mitraRows.length), note: "Mitra terdaftar", accent: "bg-hijau-muda text-primary" },
+    { label: "Total Pesanan", icon: "assignment", value: String(orders.length), note: "Seluruh transaksi", accent: "bg-kuning-lembut text-on-surface" },
+    {
+      label: "Perlu Perhatian",
+      icon: "warning",
+      value: String(orders.filter((o) => o.status === "MENUNGGU_TUKANG").length + pendingWithdrawals.length),
+      note: `${orders.filter((o) => o.status === "MENUNGGU_TUKANG").length} order, ${pendingWithdrawals.length} penarikan`,
+      accent: "bg-kuning-lembut text-warning",
+    },
+  ];
+
+  const kategoriRows = categories.map((k) => ({
+    id: String(k.id),
+    nama: k.label || k.name,
+    tarif: `Rp ${(k.price_multiple ?? 0).toLocaleString("id-ID")} / jam`,
+    komisi: `${k.commission_rate ?? 10}%`,
+    status: k.is_active === false ? "Nonaktif" : "Aktif",
+  }));
+
+  const changeWithdrawalStatus = async (id: string, status: "DISETUJUI" | "DITOLAK") => {
+    if (withdrawBusyId) return;
+    setWithdrawActionError("");
+    setWithdrawActionSuccess("");
+    setWithdrawBusyId(id);
+    const result = await updateWithdrawalStatus(id, status);
+    setWithdrawBusyId(null);
+    if (!result.ok) {
+      setWithdrawActionError(result.reason);
+      return;
+    }
+    setWithdrawActionSuccess(
+      status === "DITOLAK"
+        ? `Penarikan ${id} ditolak.`
+        : `Penarikan ${id} disetujui.`,
+    );
+  };
+
+  const withdrawalBadge = (status: WithdrawalStatus) => {
+    const cls =
+      status === "DISETUJUI"
+        ? "bg-hijau-muda text-primary border-primary/20"
+        : status === "DITOLAK"
+          ? "bg-red-50 text-error border-red-200"
+          : "bg-kuning-lembut text-warning border-accent/40";
+    return <span className={`inline-block rounded border px-2 py-0.5 text-label-sm font-semibold ${cls}`}>{status}</span>;
+  };
 
   const renderDashboard = () => (
     <div className="space-y-6 p-6">
       <PageHeader title="Dashboard Admin" subtitle="Ringkasan operasional, aktivitas terbaru, dan item yang membutuhkan perhatian." badge="Admin Overview" />
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {STATS.map((s) => {
-          const value = s.label === "Total Pesanan" ? String(orders.length) : s.value;
+        {stats.map((s) => {
           return (
           <div key={s.label} className="rounded-xl border border-outline-variant bg-surface-lowest p-4 shadow-sm">
             <div className="flex items-start justify-between">
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-on-surface-variant">{s.label}</p>
-                <p className="mt-1 text-headline-lg text-on-surface">{value}</p>
+                <p className="mt-1 text-headline-lg text-on-surface">{s.value}</p>
                 <p className="text-body-sm text-on-surface-variant">{s.note}</p>
               </div>
               <div className={`rounded-lg p-2 ${s.accent}`}><span className="material-symbols-outlined text-[20px]">{s.icon}</span></div>
@@ -174,15 +380,58 @@ export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onN
           <h2 className="mb-3 text-headline-sm text-on-surface">Perlu Perhatian</h2>
           <div className="space-y-3">
             <div className="rounded-lg border border-accent/30 bg-kuning-lembut p-3"><p className="text-label-md font-semibold text-on-surface">14 verifikasi tukang pending</p><p className="text-body-sm text-on-surface-variant">Butuh tinjauan dokumen dan portofolio.</p><button type="button" onClick={() => onNavigate("/admin-verifikasi")} className="mt-2 rounded bg-primary px-3 py-1.5 text-label-sm font-semibold text-on-primary">Tinjau Sekarang</button></div>
-            <div className="rounded-lg border border-outline-variant bg-surface p-3"><p className="text-label-md font-semibold text-on-surface">1 komplain pesanan</p><p className="text-body-sm text-on-surface-variant">Pesanan #ORD-1085 menunggu tindak lanjut admin.</p></div>
+            <div className="rounded-lg border border-outline-variant bg-surface p-3"><p className="text-label-md font-semibold text-on-surface">{pendingWithdrawals.length} penarikan menunggu</p><p className="text-body-sm text-on-surface-variant">Persetujuan penarikan hanya dapat diproses oleh admin.</p></div>
           </div>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-outline-variant bg-surface-lowest p-4 shadow-sm">
+        <div className="mb-3 flex flex-col justify-between gap-2 md:flex-row md:items-end">
+          <div>
+            <h2 className="text-headline-sm text-on-surface">Persetujuan Penarikan</h2>
+            <p className="text-body-sm text-on-surface-variant">Tukang hanya mengajukan penarikan. Admin memproses setuju/tolak.</p>
+          </div>
+          <span className="text-label-sm text-on-surface-variant">{pendingWithdrawals.length} menunggu</span>
+        </div>
+        {withdrawActionError ? <p className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-body-sm text-error">{withdrawActionError}</p> : null}
+        {withdrawActionSuccess ? <p className="mb-3 rounded-md border border-primary/20 bg-hijau-muda px-3 py-2 text-body-sm text-primary">{withdrawActionSuccess}</p> : null}
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left">
+            <thead><tr className="border-b border-outline-variant bg-surface text-label-sm uppercase tracking-wider text-on-surface-variant">
+              <th className="p-3">ID</th><th className="p-3">Tukang</th><th className="p-3">Nominal</th><th className="p-3">Rekening</th><th className="p-3">Tanggal</th><th className="p-3">Status</th><th className="p-3">Aksi</th>
+            </tr></thead>
+            <tbody className="divide-y divide-outline-variant">
+              {withdrawals.length === 0 ? (
+                <tr><td colSpan={7} className="p-4 text-body-sm text-on-surface-variant">Belum ada pengajuan penarikan.</td></tr>
+              ) : withdrawals.map((item) => (
+                <tr key={item.id} className="hover:bg-surface/60">
+                  <td className="p-3 text-body-sm font-semibold text-primary">{item.id}</td>
+                  <td className="p-3 text-body-sm text-on-surface">{tukangNameById[item.tukangId] ?? item.tukangId.slice(0, 8)}</td>
+                  <td className="p-3 text-body-sm text-on-surface">{formatRupiah(item.amount)}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{item.account}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{formatOrderDate(item.updatedAt || item.createdAt)}</td>
+                  <td className="p-3">{withdrawalBadge(item.status)}</td>
+                  <td className="p-3">
+                    {item.status === "MENUNGGU" ? (
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" disabled={withdrawBusyId === item.id} onClick={() => void changeWithdrawalStatus(item.id, "DISETUJUI")} className="rounded-md bg-primary px-3 py-1.5 text-label-sm font-semibold text-on-primary disabled:opacity-60">Setujui</button>
+                        <button type="button" disabled={withdrawBusyId === item.id} onClick={() => void changeWithdrawalStatus(item.id, "DITOLAK")} className="rounded-md border border-outline-variant bg-surface-lowest px-3 py-1.5 text-label-sm font-semibold text-on-surface disabled:opacity-60">Tolak</button>
+                      </div>
+                    ) : <span className="text-label-sm text-on-surface-variant">-</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
   );
 
   const renderPengguna = () => {
-    const rows = userTab === "pelanggan" ? PELANGGAN : MITRA;
+    const rows = userTab === "pelanggan" ? pelangganRows : mitraRows;
+    type PelangganRow = typeof pelangganRows[number];
+    type MitraRow = typeof mitraRows[number];
     return (
       <div className="space-y-6 p-6">
         <PageHeader title="Data Pengguna" subtitle="Kelola data pelanggan dan mitra tukang, status akun, dan detail pengguna." badge="Manajemen Pengguna" />
@@ -193,13 +442,15 @@ export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onN
               <th className="p-3">ID</th><th className="p-3">Nama</th><th className="p-3">{userTab === "pelanggan" ? "Email" : "Keahlian"}</th><th className="p-3">{userTab === "pelanggan" ? "Telepon" : "Rating"}</th><th className="p-3">{userTab === "pelanggan" ? "Pesanan" : "Pekerjaan"}</th><th className="p-3">Status</th><th className="p-3">Aksi</th>
             </tr></thead>
             <tbody className="divide-y divide-outline-variant">
-              {rows.map((r) => (
+              {rows.length === 0 ? (
+                <tr><td colSpan={7} className="p-4 text-body-sm text-on-surface-variant">Belum ada data pengguna.</td></tr>
+              ) : rows.map((r) => (
                 <tr key={r.id} className="hover:bg-surface/60">
                   <td className="p-3 text-body-sm font-semibold text-primary">{r.id}</td>
                   <td className="p-3 text-body-sm text-on-surface">{r.nama}</td>
-                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as typeof PELANGGAN[number]).email : (r as typeof MITRA[number]).keahlian}</td>
-                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as typeof PELANGGAN[number]).telepon : (r as typeof MITRA[number]).rating}</td>
-                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as typeof PELANGGAN[number]).pesanan : (r as typeof MITRA[number]).pekerjaan}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as PelangganRow).email : (r as MitraRow).keahlian}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as PelangganRow).telepon : (r as MitraRow).rating}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{userTab === "pelanggan" ? (r as PelangganRow).pesanan : (r as MitraRow).pekerjaan}</td>
                   <td className="p-3"><StatusBadge status={r.status} /></td>
                   <td className="p-3"><button type="button" onClick={() => setSelectedUser({ ...r, tipe: userTab } as Record<string, string | number>)} className="rounded border border-primary/30 px-3 py-1 text-label-sm font-semibold text-primary hover:bg-hijau-muda">Detail</button></td>
                 </tr>
@@ -216,22 +467,64 @@ export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onN
   const renderVerifikasi = () => (
     <div className="space-y-6 p-6">
       <PageHeader title="Verifikasi Tukang" subtitle="Tinjau pengajuan mitra, periksa dokumen, dan lakukan persetujuan atau penolakan." badge="Verifikasi" />
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-        {VERIFIKASI.map((v) => {
-          const status = verifikasiStatus[v.id] ?? v.status;
-          return (
-            <div key={v.id} className="rounded-xl border border-outline-variant bg-surface-lowest p-4 shadow-sm">
-              <div className="mb-3 flex items-start justify-between"><div><p className="text-label-sm text-on-surface-variant">{v.id} • {v.tanggal}</p><h3 className="text-headline-sm text-on-surface">{v.nama}</h3><p className="text-body-sm text-on-surface-variant">{v.keahlian} • {v.wilayah}</p></div><StatusBadge status={status} /></div>
-              <div className="space-y-2 text-body-sm text-on-surface-variant"><p><span className="font-medium text-on-surface">NIK:</span> {v.nik}</p><div><p className="font-medium text-on-surface">Dokumen Persyaratan:</p><div className="mt-1 flex flex-wrap gap-1">{v.dokumen.map((d) => <span key={d} className="rounded bg-surface border border-outline-variant px-2 py-0.5 text-label-sm">{d}</span>)}</div></div><p><span className="font-medium text-on-surface">Portofolio:</span> 3 foto pekerjaan </p></div>
-              <div className="mt-4 flex gap-2">
-                <button type="button" onClick={() => setVerifikasiStatus((p) => ({ ...p, [v.id]: "Disetujui" }))} className="flex-1 rounded bg-primary px-3 py-2 text-label-sm font-semibold text-on-primary hover:opacity-90">Setujui</button>
-                <button type="button" onClick={() => setVerifikasiStatus((p) => ({ ...p, [v.id]: "Ditolak" }))} className="flex-1 rounded border border-red-200 bg-red-50 px-3 py-2 text-label-sm font-semibold text-error hover:bg-red-100">Tolak</button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <p className="text-label-sm text-on-surface-variant">Perubahan status verifikasi berlaku pada sesi saat ini.</p>
+      {tukangRequestsError ? (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-body-sm text-error">{tukangRequestsError}</div>
+      ) : null}
+      {tukangRequestsLoading ? (
+        <div className="rounded-xl border border-outline-variant bg-surface-lowest p-8 text-center">
+          <p className="text-body-sm text-on-surface-variant">Memuat permohonan tukang...</p>
+        </div>
+      ) : tukangRequests.length === 0 ? (
+        <div className="rounded-xl border border-outline-variant bg-surface-lowest p-8 text-center">
+          <p className="text-body-sm text-on-surface-variant">Tidak ada permohonan tukang yang menunggu persetujuan.</p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-outline-variant bg-surface-lowest shadow-sm">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr className="border-b border-outline-variant bg-surface text-label-sm uppercase tracking-wider text-on-surface-variant">
+                <th className="p-3">ID</th><th className="p-3">Nama</th><th className="p-3">Email</th><th className="p-3">Telepon</th><th className="p-3">Tanggal Daftar</th><th className="p-3">Aksi</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-outline-variant">
+              {tukangRequests.map((item) => (
+                <tr key={item.id} className="hover:bg-surface/60">
+                  <td className="p-3 text-body-sm font-semibold text-primary">{item.id.slice(0, 8)}</td>
+                  <td className="p-3 text-body-sm text-on-surface">{item.full_name || item.email}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{item.email}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">{item.phone ?? "-"}</td>
+                  <td className="p-3 text-body-sm text-on-surface-variant">-</td>
+                  <td className="p-3">
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={tukangBusyId === item.id}
+                        onClick={() => void approveTukang(item.id)}
+                        className={`rounded-md px-3 py-1.5 text-label-sm font-semibold disabled:opacity-60 ${tukangBusyId === item.id ? "bg-surface-container text-on-surface-variant" : "bg-primary text-on-primary"}`}
+                      >
+                        Setujui
+                      </button>
+                      <button
+                        type="button"
+                        disabled={tukangBusyId === item.id}
+                        onClick={() => {
+                          if (window.confirm("Yakin ingin menolak permohonan tukang ini?")) {
+                            void rejectTukang(item.id);
+                          }
+                        }}
+                        className={`rounded-md border border-outline-variant px-3 py-1.5 text-label-sm font-semibold text-on-surface disabled:opacity-60 ${tukangBusyId === item.id ? "bg-surface-container text-on-surface-variant" : ""}`}
+                      >
+                        Tolak
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="text-label-sm text-on-surface-variant">Persetujuan dicatat secara permanen di database dan diterapkan pada semua sesi.</p>
     </div>
   );
 
@@ -266,12 +559,12 @@ export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onN
         <div className="overflow-x-auto rounded-xl border border-outline-variant bg-surface-lowest shadow-sm">
           <table className="w-full border-collapse text-left">
             <thead><tr className="border-b border-outline-variant bg-surface text-label-sm uppercase tracking-wider text-on-surface-variant"><th className="p-3">ID</th><th className="p-3">Kategori Layanan</th><th className="p-3">Tarif Dasar</th><th className="p-3">Komisi Platform</th><th className="p-3">Status</th></tr></thead>
-            <tbody className="divide-y divide-outline-variant">{KATEGORI.map((k) => (<tr key={k.id} className="hover:bg-surface/60"><td className="p-3 text-body-sm font-semibold text-primary">{k.id}</td><td className="p-3 text-body-sm">{k.nama}</td><td className="p-3 text-body-sm text-on-surface-variant">{k.tarif}</td><td className="p-3 text-body-sm text-on-surface-variant">{k.komisi}</td><td className="p-3"><StatusBadge status={k.status} /></td></tr>))}</tbody>
+            <tbody className="divide-y divide-outline-variant">{kategoriRows.map((k) => (<tr key={k.id} className="hover:bg-surface/60"><td className="p-3 text-body-sm font-semibold text-primary">{k.id}</td><td className="p-3 text-body-sm">{k.nama}</td><td className="p-3 text-body-sm text-on-surface-variant">{k.tarif}</td><td className="p-3 text-body-sm text-on-surface-variant">{k.komisi}</td><td className="p-3"><StatusBadge status={k.status} /></td></tr>))}</tbody>
           </table>
         </div>
       )}
       <Drawer open={!!selectedOrder} title="Detail Pesanan" onClose={() => setSelectedOrder(null)}>
-        {selectedOrder ? <div className="space-y-3 text-body-sm"><p><span className="text-on-surface-variant">ID:</span> <b className="text-on-surface">{selectedOrder.id}</b></p><p><span className="text-on-surface-variant">Pelanggan:</span> <b className="text-on-surface">{selectedOrder.customerName}</b></p><p><span className="text-on-surface-variant">Tukang:</span> <b className="text-on-surface">{selectedOrder.tukangName ?? "Menunggu penugasan"}</b></p><p><span className="text-on-surface-variant">Kategori:</span> <b className="text-on-surface">{selectedOrder.categoryLabel}</b></p><p><span className="text-on-surface-variant">Deskripsi:</span> <b className="text-on-surface">{selectedOrder.description}</b></p><p><span className="text-on-surface-variant">Alamat:</span> <b className="text-on-surface">{selectedOrder.address}</b></p><p><span className="text-on-surface-variant">Jadwal:</span> <b className="text-on-surface">{selectedOrder.schedule}</b></p><p><span className="text-on-surface-variant">Total:</span> <b className="text-on-surface">{formatRupiah(selectedOrder.totalCost)}</b></p><p><span className="text-on-surface-variant">Status:</span> <StatusBadge status={ORDER_STATUS_LABEL[selectedOrder.status]} /></p><p><span className="text-on-surface-variant">Diperbarui:</span> <b className="text-on-surface">{formatOrderDate(selectedOrder.updatedAt)}</b></p><p><span className="text-on-surface-variant">Pengajuan Serah Terima:</span> <b className="text-on-surface">{selectedOrder.handover?.submittedAt ? `${selectedOrder.handover.submittedByName} · ${formatOrderDate(selectedOrder.handover.submittedAt)}` : "Belum diajukan"}</b></p><p><span className="text-on-surface-variant">Konfirmasi Pelanggan:</span> <b className="text-on-surface">{selectedOrder.handover?.confirmedAt ? `${selectedOrder.handover.confirmedByName ?? selectedOrder.customerName} · ${formatOrderDate(selectedOrder.handover.confirmedAt)}` : "Belum dikonfirmasi"}</b></p><p><span className="text-on-surface-variant">Checklist:</span> <b className="text-on-surface">{selectedOrder.checklist ? `${selectedOrder.checklist.filter((item) => item.done).length}/${selectedOrder.checklist.length} selesai` : "Belum tersedia"}</b></p><p><span className="text-on-surface-variant">Nota Material:</span> <b className="text-on-surface">{selectedOrder.notas?.length ?? 0} item</b></p><div className="rounded-lg border border-outline-variant bg-surface p-3 text-on-surface-variant">Rincian biaya: {selectedOrder.costBreakdown.map((item) => `${item.label} (${formatRupiah(item.amount)})`).join(", ")}</div></div> : null}
+        {selectedOrder ? <div className="space-y-3 text-body-sm"><p><span className="text-on-surface-variant">ID:</span> <b className="text-on-surface">{selectedOrder.id}</b></p><p><span className="text-on-surface-variant">Pelanggan:</span> <b className="text-on-surface">{selectedOrder.customerName}</b></p><p><span className="text-on-surface-variant">Tukang:</span> <b className="text-on-surface">{selectedOrder.tukangName ?? "Menunggu penugasan"}</b></p><p><span className="text-on-surface-variant">Kategori:</span> <b className="text-on-surface">{selectedOrder.categoryLabel}</b></p><p><span className="text-on-surface-variant">Deskripsi:</span> <b className="text-on-surface">{selectedOrder.description}</b></p><p><span className="text-on-surface-variant">Alamat:</span> <b className="text-on-surface">{selectedOrder.address}</b></p><p><span className="text-on-surface-variant">Jadwal:</span> <b className="text-on-surface">{formatOrderSchedule(selectedOrder.schedule)}</b></p><p><span className="text-on-surface-variant">Total:</span> <b className="text-on-surface">{formatRupiah(selectedOrder.totalCost)}</b></p><p><span className="text-on-surface-variant">Status:</span> <StatusBadge status={ORDER_STATUS_LABEL[selectedOrder.status]} /></p><p><span className="text-on-surface-variant">Diperbarui:</span> <b className="text-on-surface">{formatOrderDate(selectedOrder.updatedAt)}</b></p><p><span className="text-on-surface-variant">Pengajuan Serah Terima:</span> <b className="text-on-surface">{selectedOrder.handover?.submittedAt ? `${selectedOrder.handover.submittedByName} · ${formatOrderDate(selectedOrder.handover.submittedAt)}` : "Belum diajukan"}</b></p><p><span className="text-on-surface-variant">Konfirmasi Pelanggan:</span> <b className="text-on-surface">{selectedOrder.handover?.confirmedAt ? `${selectedOrder.handover.confirmedByName ?? selectedOrder.customerName} · ${formatOrderDate(selectedOrder.handover.confirmedAt)}` : "Belum dikonfirmasi"}</b></p><p><span className="text-on-surface-variant">Checklist:</span> <b className="text-on-surface">{selectedOrder.checklist ? `${selectedOrder.checklist.filter((item) => item.done).length}/${selectedOrder.checklist.length} selesai` : "Belum tersedia"}</b></p><p><span className="text-on-surface-variant">Nota Material:</span> <b className="text-on-surface">{selectedOrder.notas?.length ?? 0} item</b></p><div className="rounded-lg border border-outline-variant bg-surface p-3 text-on-surface-variant">Rincian biaya: {selectedOrder.costBreakdown.map((item) => `${item.label} (${formatRupiah(item.amount)})`).join(", ")}</div></div> : null}
       </Drawer>
     </div>
   );
@@ -323,7 +616,7 @@ export default function DashboardAdmin({ onNavigate, view = "dashboard" }: { onN
     <DashboardShell
       sections={SECTIONS}
       activeId={view === "pengaturan" ? "dashboard" : view}
-      user={{ name: "Super Admin", id: "ID: #ADM-001", icon: "admin_panel_settings" }}
+      user={{ name: user?.name ?? "Admin", id: user ? `ID: ${user.id.slice(0, 8)}` : "ID: -", icon: "admin_panel_settings" }}
       onNavigate={onNavigate}
       onSettingsClick={() => onNavigate("/admin-pengaturan")}
       settingsActive={view === "pengaturan"}

@@ -2,103 +2,104 @@
 
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import type { AppRoute } from "./navigation";
+import { createClient } from "@/lib/supabase/client";
 
 type AuthMode = "login" | "register";
-type Role = "TUKANG" | "PELANGGAN" | "ADMIN";
+type Role = "TUKANG" | "CLIENT" | "ADMIN";
 
 export type AuthRole = Role;
 
-type DemoAccount = {
-  name: string;
-  email: string;
-  password: string;
-  role: Role;
-  target: AppRoute;
-};
-
 export type AuthSession = {
+  id: string;
   name: string;
   email: string;
   role: AuthRole;
+  approval_status: "pending" | "approved" | "rejected";
   target: AppRoute;
 };
 
-const SESSION_STORAGE_KEY = "tukang-o.session.v1";
-
-const DEMO_ACCOUNTS: DemoAccount[] = [
-  { name: "Amba", email: "tukang@tukango.demo", password: "demo123", role: "TUKANG", target: "/dashboard" },
-  { name: "Rusdi", email: "client@tukango.demo", password: "demo123", role: "PELANGGAN", target: "/pelanggan" },
-  { name: "Asep", email: "admin@tukango.demo", password: "demo123", role: "ADMIN", target: "/admin" },
-];
+const LEGACY_SESSION_STORAGE_KEY = "tukang-o.session.v1";
 
 const roleLabel: Record<Role, string> = {
   TUKANG: "Tukang",
-  PELANGGAN: "Pelanggan/Client",
+  CLIENT: "Pelanggan/Client",
   ADMIN: "Admin",
 };
 
-export function clearAuthSession() {
+export const ROLE_TARGET: Record<AuthRole, AppRoute> = {
+  CLIENT: "/pelanggan",
+  TUKANG: "/dashboard",
+  ADMIN: "/admin",
+};
+
+export function clearLegacyAuthSession() {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_SESSION_STORAGE_KEY);
   } catch {
     return;
   }
 }
 
-export function readAuthSession(): AuthSession | null {
-  if (typeof window === "undefined") return null;
-
-  try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-
-    const stored = JSON.parse(raw) as Partial<AuthSession>;
-    if (
-      typeof stored.email !== "string" ||
-      typeof stored.role !== "string" ||
-      typeof stored.target !== "string"
-    ) {
-      clearAuthSession();
-      return null;
-    }
-
-    const account = DEMO_ACCOUNTS.find(
-      (item) => item.email === stored.email && item.role === stored.role && item.target === stored.target,
-    );
-
-    if (!account) {
-      clearAuthSession();
-      return null;
-    }
-
-    return {
-      name: account.name,
-      email: account.email,
-      role: account.role,
-      target: account.target,
-    };
-  } catch {
-    clearAuthSession();
-    return null;
+function mapAuthError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes("invalid login credentials")) return "Email atau password tidak sesuai.";
+  if (lower.includes("email not confirmed")) {
+    return "Email belum dikonfirmasi. Silakan buka link konfirmasi di email Anda terlebih dahulu.";
   }
+  if (lower.includes("already registered") || lower.includes("already been registered")) {
+    return "Email sudah terdaftar. Silakan masuk menggunakan akun tersebut.";
+  }
+  if (lower.includes("password should be at least")) return "Password minimal 6 karakter.";
+  if (lower.includes("unable to validate email")) return "Format email tidak valid.";
+  return message || "Terjadi kesalahan. Silakan coba lagi.";
 }
 
-function saveAuthSession(account: DemoAccount): AuthSession {
-  const session: AuthSession = {
-    name: account.name,
-    email: account.email,
-    role: account.role,
-    target: account.target,
-  };
+export async function fetchUserProfile(userId: string): Promise<AuthSession | null> {
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, email, full_name, role, approval_status")
+    .eq("id", userId)
+    .single();
 
-  try {
-    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    return session;
+  if (error || !data) return null;
+
+  // Normalisasi role: database bisa menyimpan lowercase/uppercase,
+  // aplikasi selalu menggunakan uppercase (CLIENT / TUKANG / ADMIN).
+  const rawRole = String(data.role ?? "").toUpperCase();
+  let role: AuthRole = "CLIENT";
+  if (rawRole === "TUKANG") role = "TUKANG";
+  else if (rawRole === "ADMIN") role = "ADMIN";
+  // role tidak dikenal tetap diarahkan ke CLIENT (hak akses paling terbatas)
+
+  const approvalStatus = (data.approval_status ?? "approved") as
+    | "pending"
+    | "approved"
+    | "rejected";
+
+  // Hitung target route berdasarkan role dan approval_status
+  let target: AppRoute;
+  if (role === "CLIENT") {
+    target = "/pelanggan";
+  } else if (role === "ADMIN") {
+    target = "/admin";
+  } else if (role === "TUKANG") {
+    if (approvalStatus === "pending") target = "/tukang-pending";
+    else if (approvalStatus === "rejected") target = "/tukang-rejected";
+    else target = "/dashboard";
+  } else {
+    target = "/pelanggan";
   }
 
-  return session;
+  return {
+    id: data.id,
+    name: data.full_name || data.email || "Pengguna",
+    email: data.email || "",
+    role,
+    approval_status: approvalStatus,
+    target,
+  };
 }
 
 interface AuthPageProps {
@@ -108,9 +109,11 @@ interface AuthPageProps {
 export default function AuthPage({ onAuthenticated }: AuthPageProps) {
   const [mode, setMode] = useState<AuthMode>("login");
   const [form, setForm] = useState({ name: "", email: "", password: "", confirmPassword: "" });
+  const [registerRole, setRegisterRole] = useState<"CLIENT" | "TUKANG">("CLIENT");
   const [terms, setTerms] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
@@ -125,8 +128,9 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
     setSuccess("");
   };
 
-  const handleLogin = (e: FormEvent) => {
+  const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setError("");
     setSuccess("");
     const email = form.email.trim().toLowerCase();
@@ -136,18 +140,41 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setError("Format email tidak valid.");
     if (!password) return setError("Password wajib diisi.");
 
-    const account = DEMO_ACCOUNTS.find((item) => item.email === email);
-    if (!account || account.password !== password) {
-      return setError("Email atau password tidak sesuai.");
-    }
+    setBusy(true);
+    try {
+      const supabase = createClient();
+      const { data, error: signInError } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+      if (signInError) {
+        setError(mapAuthError(signInError.message));
+        return;
+      }
+      if (!data.user) {
+        setError("Login gagal. Silakan coba lagi.");
+        return;
+      }
 
-    const session = saveAuthSession(account);
-    setSuccess(`Login berhasil sebagai ${account.name} (${roleLabel[account.role]}). Mengarahkan ke panel...`);
-    setTimeout(() => onAuthenticated(session), 450);
+      const profile = await fetchUserProfile(data.user.id);
+      if (!profile) {
+        setError("Profil pengguna tidak ditemukan. Hubungi administrator.");
+        return;
+      }
+
+      clearLegacyAuthSession();
+      setSuccess(`Login berhasil sebagai ${profile.name} (${roleLabel[profile.role]}). Mengarahkan ke panel...`);
+      setTimeout(() => onAuthenticated(profile), 350);
+    } catch {
+      setError("Gagal terhubung ke server. Silakan coba lagi.");
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleRegister = (e: FormEvent) => {
+  const handleRegister = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setError("");
     setSuccess("");
     const name = form.name.trim();
@@ -164,10 +191,59 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
     if (!confirmPassword) return setError("Konfirmasi password wajib diisi.");
     if (password !== confirmPassword) return setError("Konfirmasi password tidak sama.");
     if (!terms) return setError("Anda perlu menyetujui Syarat Layanan dan Kebijakan Privasi.");
+    if (registerRole !== "CLIENT" && registerRole !== "TUKANG") {
+      return setError("Pilih jenis akun Pelanggan atau Tukang.");
+    }
 
-    setSuccess("Pendaftaran berhasil. Silakan masuk menggunakan akun Anda.");
-    setMode("login");
-    setForm((prev) => ({ ...prev, password: "", confirmPassword: "" }));
+    setBusy(true);
+    try {
+      const supabase = createClient();
+      const { data, error: signUpError } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: {
+            full_name: name,
+            role: registerRole,
+          },
+        },
+      });
+
+      if (signUpError) {
+        setError(mapAuthError(signUpError.message));
+        return;
+      }
+
+      if (data.user && !data.session) {
+        setSuccess(
+          "Pendaftaran berhasil! Konfirmasi email Anda terlebih dahulu — " +
+            "kami telah mengirim link konfirmasi ke " +
+            email +
+            ". Setelah dikonfirmasi, silakan masuk menggunakan akun Anda.",
+        );
+        setForm((prev) => ({ ...prev, password: "", confirmPassword: "" }));
+        return;
+      }
+
+      if (data.session && data.user) {
+        const profile = await fetchUserProfile(data.user.id);
+        if (!profile) {
+          setError("Pendaftaran berhasil tetapi profil gagal dibuat. Silakan masuk terlebih dahulu.");
+          setMode("login");
+          return;
+        }
+        clearLegacyAuthSession();
+        setSuccess("Pendaftaran berhasil. Mengarahkan ke panel...");
+        setTimeout(() => onAuthenticated(profile), 350);
+        return;
+      }
+
+      setError("Pendaftaran gagal diproses. Silakan coba lagi.");
+    } catch {
+      setError("Gagal terhubung ke server. Silakan coba lagi.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const inputClass =
@@ -250,14 +326,15 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 onChange={handleChange}
                 placeholder="Masukkan password"
                 className={inputClass}
-                autoComplete="off"
+                autoComplete="current-password"
               />
             </label>
             <button
               type="submit"
-              className="h-12 w-full rounded-xl bg-primary text-label-md font-semibold text-on-primary transition-colors hover:bg-primary-strong"
+              disabled={busy}
+              className="h-12 w-full rounded-xl bg-primary text-label-md font-semibold text-on-primary transition-colors hover:bg-primary-strong disabled:cursor-not-allowed disabled:opacity-60"
             >
-              MASUK
+              {busy ? "Memproses..." : "MASUK"}
             </button>
           </form>
         ) : (
@@ -286,6 +363,37 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 autoComplete="off"
               />
             </label>
+            <fieldset className="block">
+              <legend className="mb-2 block text-label-md text-on-surface">Jenis Akun</legend>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setRegisterRole("CLIENT"); setError(""); }}
+                  aria-pressed={registerRole === "CLIENT"}
+                  className={`rounded-xl border px-3 py-3 text-left transition-colors ${
+                    registerRole === "CLIENT"
+                      ? "border-primary bg-hijau-muda ring-1 ring-primary/20"
+                      : "border-outline-variant bg-surface hover:border-primary/30"
+                  }`}
+                >
+                  <span className="block text-[0.9rem] font-semibold text-on-surface">Pelanggan</span>
+                  <span className="block text-[12px] text-on-surface-variant">Cari & pesan jasa tukang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setRegisterRole("TUKANG"); setError(""); }}
+                  aria-pressed={registerRole === "TUKANG"}
+                  className={`rounded-xl border px-3 py-3 text-left transition-colors ${
+                    registerRole === "TUKANG"
+                      ? "border-primary bg-hijau-muda ring-1 ring-primary/20"
+                      : "border-outline-variant bg-surface hover:border-primary/30"
+                  }`}
+                >
+                  <span className="block text-[0.9rem] font-semibold text-on-surface">Tukang</span>
+                  <span className="block text-[12px] text-on-surface-variant">Terima & kerjakan pesanan</span>
+                </button>
+              </div>
+            </fieldset>
             <label className="block">
               <span className="mb-2 block text-label-md text-on-surface">Password</span>
               <input
@@ -324,9 +432,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
             </label>
             <button
               type="submit"
-              className="h-12 w-full rounded-xl bg-accent text-label-md font-semibold text-on-surface transition-colors hover:bg-kuning-utama"
+              disabled={busy}
+              className="h-12 w-full rounded-xl bg-accent text-label-md font-semibold text-on-surface transition-colors hover:bg-kuning-utama disabled:cursor-not-allowed disabled:opacity-60"
             >
-              DAFTAR
+              {busy ? "Memproses..." : "DAFTAR"}
             </button>
           </form>
         )}

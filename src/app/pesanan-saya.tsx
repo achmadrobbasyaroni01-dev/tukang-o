@@ -1,18 +1,22 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
 import {
-  CUSTOMER_AMBA,
   ORDER_STATUS_LABEL,
+  canCancelOrder,
+  cancelOrder,
   formatOrderDate,
+  formatOrderSchedule,
   confirmHandover,
   formatRupiah,
+  getOrderNotaPhotoUrl,
   submitOrderReview,
   useOrders,
   type OrderStatus,
 } from "./order-store";
+import type { AuthSession } from "./auth";
 
 const SECTIONS: NavSection[] = [
   {
@@ -40,6 +44,36 @@ function StatusBadge({ status }: { status: OrderStatus }) {
   return <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-semibold ${STATUS_CLASS[status]}`}>{ORDER_STATUS_LABEL[status]}</span>;
 }
 
+function NotaAttachment({ foto, label }: { foto: string; label: string }) {
+  const [url, setUrl] = useState("");
+  const [loadError, setLoadError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    void getOrderNotaPhotoUrl(foto)
+      .then((signedUrl) => {
+        if (!active) return;
+        if (signedUrl) setUrl(signedUrl);
+        else setLoadError("File nota tidak dapat dibuka.");
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setLoadError(error instanceof Error ? error.message : "Gagal memuat nota.");
+      });
+    return () => {
+      active = false;
+    };
+  }, [foto]);
+
+  if (loadError) return <span role="alert" className="mt-1 block text-error">{loadError}</span>;
+  if (!url) return <span className="mt-1 block text-on-surface-variant">Memuat nota...</span>;
+  return (
+    <a href={url} target="_blank" rel="noreferrer" className="mt-1 inline-block font-semibold text-primary underline">
+      {label}
+    </a>
+  );
+}
+
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex flex-col gap-0.5 border-b border-primary-strong py-2 last:border-0">
@@ -51,12 +85,11 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 
 interface PesananSayaProps {
   onNavigate: (path: AppRoute) => void;
-  name: string;
-  email: string;
+  user: AuthSession;
 }
 
-export default function PesananSaya({ onNavigate, name, email }: PesananSayaProps) {
-  const { orders } = useOrders();
+export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
+  const { orders, refresh } = useOrders();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [rating, setRating] = useState(0);
   const [comment, setComment] = useState("");
@@ -64,8 +97,10 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
   const [success, setSuccess] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [confirmingHandover, setConfirmingHandover] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
-  const customerId = email === "client@tukango.demo" ? CUSTOMER_AMBA.id : email;
+  const customerId = user.id;
   const myOrders = orders
     .filter((order) => order.customerId === customerId)
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
@@ -79,6 +114,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
     setComment("");
     setError("");
     setSuccess("");
+    setCancelDialogOpen(false);
   };
 
   const backToList = () => {
@@ -87,6 +123,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
     setComment("");
     setError("");
     setSuccess("");
+    setCancelDialogOpen(false);
   };
 
   const submitReview = async (e: FormEvent) => {
@@ -124,6 +161,27 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
     }
   };
 
+  const batalkanPesanan = async () => {
+    if (!selected || cancelling || !canCancelOrder(selected, customerId)) return;
+    setCancelling(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await cancelOrder(selected.id, customerId);
+      if (!result.ok) {
+        setError(result.reason);
+        return;
+      }
+      refresh();
+      setCancelDialogOpen(false);
+      setSuccess("Pesanan berhasil dibatalkan.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Gagal membatalkan pesanan. Silakan coba lagi.");
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const terimaSerahTerima = async () => {
     if (!selected || confirmingHandover) return;
     if (selected.status !== "MENUNGGU_SERAH_TERIMA" || selected.handover?.confirmedAt) return;
@@ -134,7 +192,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
     setSuccess("");
     setConfirmingHandover(true);
     try {
-      const result = await confirmHandover(selected.id, { id: customerId, name });
+      const result = await confirmHandover(selected.id, { id: customerId, name: user.name });
       if (!result.ok) {
         setError(result.reason);
         return;
@@ -155,7 +213,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
     <DashboardShell
       sections={SECTIONS}
       activeId="pesanan-saya"
-      user={{ name, id: email, icon: "person" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "person" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/pelanggan-profil")}
     >
@@ -208,8 +266,20 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
               <InfoRow label="Kategori" value={selected.categoryLabel} />
               <InfoRow label="Deskripsi Pekerjaan" value={selected.description} />
               <InfoRow label="Alamat Pengerjaan" value={selected.address} />
-              <InfoRow label="Jadwal Pengerjaan" value={selected.schedule} />
+              <InfoRow label="Jadwal Pengerjaan" value={formatOrderSchedule(selected.schedule)} />
               <InfoRow label="Tanggal Pemesanan" value={formatOrderDate(selected.createdAt)} />
+              {canCancelOrder(selected, customerId) ? (
+                <div className="mt-4">
+                  <button
+                    type="button"
+                    onClick={() => setCancelDialogOpen(true)}
+                    disabled={cancelling}
+                    className="border border-error bg-red-50 px-4 py-2 text-label-sm font-bold uppercase text-error hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Batalkan Pesanan
+                  </button>
+                </div>
+              ) : null}
             </section>
 
             <section className="rounded-2xl border border-outline-variant/60 bg-surface-lowest p-5 shadow-sm">
@@ -254,7 +324,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
                 <InfoRow label="Diajukan Tukang" value={`${selected.handover.submittedByName} · ${formatOrderDate(selected.handover.submittedAt)}`} />
               ) : null}
               {selected.handover?.confirmedAt ? (
-                <InfoRow label="Dikonfirmasi Pelanggan" value={`${selected.handover.confirmedByName ?? name} · ${formatOrderDate(selected.handover.confirmedAt)}`} />
+                <InfoRow label="Dikonfirmasi Pelanggan" value={`${selected.handover.confirmedByName ?? user.name} · ${formatOrderDate(selected.handover.confirmedAt)}`} />
               ) : null}
               <div className="mt-3 grid gap-3 md:grid-cols-2">
                 <div>
@@ -278,8 +348,8 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
                     <ul className="space-y-1 text-body-sm text-primary-strong">
                       {selected.notas.map((item) => (
                         <li key={item.id} className="border-b border-dashed border-primary-strong/40 py-1">
-                          {item.nama} — <span className="font-bold">{formatRupiah(item.harga)}</span>
-                          {item.foto ? ` (Struk: ${item.foto})` : ""}
+                          <p>{item.nama} — <span className="font-bold">{formatRupiah(item.harga)}</span></p>
+                          {item.foto ? <NotaAttachment foto={item.foto} label={item.namaFile ?? item.nama} /> : null}
                         </li>
                       ))}
                     </ul>
@@ -302,6 +372,20 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
                 </div>
               ) : null}
             </section>
+
+            {cancelDialogOpen && selected && canCancelOrder(selected, customerId) ? (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true" aria-labelledby="cancel-order-title">
+                <div className="w-full max-w-lg rounded-2xl border border-outline-variant/60 bg-surface-lowest p-6 shadow-xl animate-fade-in">
+                  <h2 id="cancel-order-title" className="text-[1.2rem] font-semibold text-on-surface">Batalkan pesanan ini?</h2>
+                  <p className="mt-2 text-body-sm text-on-surface-variant">Apakah kamu yakin ingin membatalkan pesanan ini? Tindakan ini tidak dapat dilakukan kembali.</p>
+                  {error ? <div role="alert" className="mt-4 border-2 border-error bg-red-50 px-3 py-2 text-body-sm text-error">{error}</div> : null}
+                  <div className="mt-5 flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={() => setCancelDialogOpen(false)} disabled={cancelling} className="rounded-xl border border-outline-variant/70 px-4 py-2.5 text-[13px] font-semibold text-on-surface hover:bg-surface-low disabled:opacity-60">Kembali</button>
+                    <button type="button" onClick={() => void batalkanPesanan()} disabled={cancelling} className="rounded-xl bg-error px-4 py-2.5 text-[13px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60">Ya, Batalkan Pesanan</button>{cancelling ? <span role="status" className="self-center text-body-sm text-on-surface-variant">Memproses...</span> : null}
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {error || success ? (
               <div className="lg:col-span-2">
@@ -439,7 +523,7 @@ export default function PesananSaya({ onNavigate, name, email }: PesananSayaProp
                         {formatOrderDate(order.createdAt)}
                       </td>
                       <td className="whitespace-nowrap border-r border-outline-variant/50 px-4 py-3 text-body-sm text-primary-strong">
-                        {order.schedule}
+                        {formatOrderSchedule(order.schedule)}
                       </td>
                       <td className="border-r border-outline-variant/50 px-4 py-3 text-center">
                         <StatusBadge status={order.status} />

@@ -3,7 +3,8 @@
 import { useState } from "react";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
-import { CUSTOMER_AMBA, formatOrderDate, formatRupiah, useOrders } from "./order-store";
+import { formatOrderDate, formatRupiah, useOrders } from "./order-store";
+import type { AuthSession } from "./auth";
 
 interface Transaction {
   id: number;
@@ -30,8 +31,10 @@ const SECTIONS: NavSection[] = [
 
 export default function RiwayatTransaksi({
   onNavigate,
+  user,
 }: {
   onNavigate: (path: AppRoute) => void;
+  user: AuthSession;
 }) {
   const [filter, setFilter] = useState<"semua" | "selesai" | "dibatalkan">("semua");
   const [search, setSearch] = useState("");
@@ -39,7 +42,7 @@ export default function RiwayatTransaksi({
   const transactions: Transaction[] = orders
     .filter(
       (order) =>
-        order.customerId === CUSTOMER_AMBA.id &&
+        order.customerId === user.id &&
         (order.status === "SELESAI" || order.status === "DIBATALKAN"),
     )
     .map((order, index) => ({
@@ -56,7 +59,7 @@ export default function RiwayatTransaksi({
   const totalAmount = orders
     .filter(
       (order) =>
-        order.customerId === CUSTOMER_AMBA.id &&
+        order.customerId === user.id &&
         order.status === "SELESAI",
     )
     .reduce((sum, order) => sum + order.totalCost, 0);
@@ -76,7 +79,7 @@ export default function RiwayatTransaksi({
     <DashboardShell
       sections={SECTIONS}
       activeId="riwayat"
-      user={{ name: "Pengguna Aktif", id: "ID: #TK-9021", icon: "person" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "person" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/pelanggan-profil")}
     >
@@ -147,7 +150,7 @@ export default function RiwayatTransaksi({
               label: "Dibatalkan / Void",
               icon: "cancel",
               value: `${cancelledCount} Pesanan`,
-              note: "[ Refund Selesai ]",
+              note: "[ Tidak dihitung sebagai pendapatan ]",
             },
           ].map((card) => (
             <div

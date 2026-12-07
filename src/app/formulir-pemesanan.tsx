@@ -1,9 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
-import { CUSTOMER_AMBA, createOrder } from "./order-store";
+import { createOrder } from "./order-store";
+import type { AuthSession } from "./auth";
+import { createClient } from "@/lib/supabase/client";
 
 const SECTIONS: NavSection[] = [
   {
@@ -25,7 +27,7 @@ function createIdempotencyKey() {
   return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-const CATEGORIES = [
+const FALLBACK_CATEGORIES = [
   { value: "", label: "Pilih Kategori (Kelistrikan, Pipa & Saluran Air, Atap & Bangunan, Cat & Dinding, Kayu/Furnitur)", disabled: true },
   { value: "listrik", label: "Kelistrikan (Korsleting, Saklar, Panel, Instalasi Titik Baru)" },
   { value: "pipa", label: "Pipa & Saluran Air (Kebocoran, Pompa, Wastafel Mampet, Toren)" },
@@ -35,10 +37,14 @@ const CATEGORIES = [
   { value: "umum", label: "Lainnya (Perbaikan Umum Terpadu)" },
 ];
 
+type CategoryOption = { value: string; label: string; disabled?: boolean };
+
 export default function FormulirPemesanan({
   onNavigate,
+  user,
 }: {
   onNavigate: (path: AppRoute) => void;
+  user: AuthSession;
 }) {
   const [form, setForm] = useState({
     kategori: "",
@@ -46,10 +52,41 @@ export default function FormulirPemesanan({
     alamat: "",
     targetTanggal: "",
   });
+  const [categories, setCategories] = useState<CategoryOption[]>(FALLBACK_CATEGORIES);
   const [photoName, setPhotoName] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const idempotencyKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const supabase = createClient();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data } = await supabase
+          .from("categories")
+          .select("name, label, description, is_active")
+          .eq("is_active", true)
+          .order("name");
+        if (cancelled || !data || !data.length) return;
+        const mapped: CategoryOption[] = [
+          { value: "", label: FALLBACK_CATEGORIES[0].label, disabled: true },
+          ...data.map((row: { name: string; label: string; description?: string | null }) => ({
+            value: row.name,
+            label: row.description
+              ? `${row.label} (${row.description})`
+              : row.label,
+          })),
+        ];
+        setCategories(mapped);
+      } catch {
+        // fallback kategori tetap berlaku
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
@@ -83,14 +120,14 @@ export default function FormulirPemesanan({
       return;
     }
 
-    const category = CATEGORIES.find((item) => item.value === form.kategori);
+    const category = categories.find((item) => item.value === form.kategori);
     if (!idempotencyKeyRef.current) idempotencyKeyRef.current = createIdempotencyKey();
     setSubmitting(true);
     try {
       const result = await createOrder({
         idempotencyKey: idempotencyKeyRef.current,
-        customerId: CUSTOMER_AMBA.id,
-        customerName: CUSTOMER_AMBA.name,
+        customerId: user.id,
+        customerName: user.name,
         category: form.kategori,
         categoryLabel: category?.label ?? form.kategori,
         description: form.kerusakan,
@@ -114,17 +151,11 @@ export default function FormulirPemesanan({
     }
   };
 
-  const steps = [
-    { no: "01", label: "Detail Perbaikan" },
-    { no: "02", label: "Verifikasi Biaya" },
-    { no: "03", label: "Penugasan Teknisi" },
-  ];
-
   return (
     <DashboardShell
       sections={SECTIONS}
       activeId="buat-pesanan"
-      user={{ name: "Pengguna Aktif", id: "ID: #TK-9021", icon: "person" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "person" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/pelanggan-profil")}
     >
@@ -195,7 +226,7 @@ export default function FormulirPemesanan({
                 </div>
               </div>
               <div className="grid gap-2 sm:grid-cols-2">
-                {CATEGORIES.filter((c) => c.value).map((c) => {
+                {categories.filter((c) => c.value).map((c) => {
                   const icons: Record<string, string> = { listrik: "bolt", pipa: "plumbing", atap: "roofing", cat: "format_paint", kayu: "carpenter", umum: "handyman" };
                   const selected = form.kategori === c.value;
                   return (
@@ -331,7 +362,7 @@ export default function FormulirPemesanan({
             <div className="rounded-2xl border border-outline-variant/60 bg-surface-lowest p-5 shadow-sm">
               <p className="mb-3 text-[13px] font-semibold uppercase tracking-wider text-primary">Ringkasan Pesanan</p>
               <dl className="space-y-3 text-[13px]">
-                <div className="flex justify-between gap-3"><dt className="text-on-surface-variant">Kategori</dt><dd className="text-right font-medium text-on-surface">{CATEGORIES.find(c=>c.value===form.kategori)?.label.split(" (")[0] || "Belum dipilih"}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-on-surface-variant">Kategori</dt><dd className="text-right font-medium text-on-surface">{categories.find(c=>c.value===form.kategori)?.label.split(" (")[0] || "Belum dipilih"}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-on-surface-variant">Jadwal</dt><dd className="text-right font-medium text-on-surface">{form.targetTanggal || "Fleksibel"}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-on-surface-variant">Foto</dt><dd className="text-right font-medium text-on-surface">{photoName ? "1 lampiran" : "Tidak ada"}</dd></div>
               </dl>

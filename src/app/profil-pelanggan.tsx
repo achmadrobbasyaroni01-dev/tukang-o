@@ -2,7 +2,7 @@
 
 import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
-import { CUSTOMER_AMBA } from "./order-store";
+import type { AuthSession } from "./auth";
 
 const SECTIONS: NavSection[] = [
   {
@@ -19,16 +19,15 @@ const SECTIONS: NavSection[] = [
 
 interface ProfilPelangganProps {
   onNavigate: (path: AppRoute) => void;
-  name: string;
-  email: string;
+  user: AuthSession;
 }
 
-export default function ProfilPelanggan({ onNavigate, name, email }: ProfilPelangganProps) {
+export default function ProfilPelanggan({ onNavigate, user }: ProfilPelangganProps) {
   return (
     <DashboardShell
       sections={SECTIONS}
       activeId="profil"
-      user={{ name, id: email, icon: "person" }}
+      user={{ name: user.name, id: `ID: ${user.id.slice(0, 8)}`, icon: "person" }}
       onNavigate={onNavigate}
       onProfileClick={() => onNavigate("/pelanggan-profil")}
       profileActive
@@ -67,15 +66,15 @@ export default function ProfilPelanggan({ onNavigate, name, email }: ProfilPelan
             <div className="space-y-3 text-body-md text-primary-strong">
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-outline">Nama</p>
-                <p className="font-bold">{name}</p>
+                <p className="font-bold">{user.name}</p>
               </div>
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-outline">Email</p>
-                <p className="font-bold">{email}</p>
+                <p className="font-bold">{user.email}</p>
               </div>
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-outline">ID Pelanggan</p>
-                <p className="font-bold">{CUSTOMER_AMBA.id}</p>
+                <p className="font-bold">{user.id}</p>
               </div>
             </div>
           </div>
@@ -90,7 +89,7 @@ export default function ProfilPelanggan({ onNavigate, name, email }: ProfilPelan
             <div className="space-y-3 text-body-md text-primary-strong">
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-outline">Peran</p>
-                <p className="font-bold">PELANGGAN</p>
+                <p className="font-bold">{user.role}</p>
               </div>
               <div>
                 <p className="text-label-sm uppercase tracking-wider text-outline">Status</p>

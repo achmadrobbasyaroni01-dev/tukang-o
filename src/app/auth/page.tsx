@@ -2,16 +2,19 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import AuthPage, { readAuthSession } from "../auth";
+import AuthPage from "../auth";
+import { createClient } from "@/lib/supabase/client";
 
 export default function AuthRoute() {
   const router = useRouter();
 
   useEffect(() => {
-    const session = readAuthSession();
-    if (session) {
-      router.push("/");
-    }
+    const supabase = createClient();
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session) {
+        router.push("/");
+      }
+    });
   }, [router]);
 
   return (
