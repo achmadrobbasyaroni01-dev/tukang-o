@@ -35,6 +35,8 @@ const ROLE_ROUTES: Record<AuthRole, AppRoute[]> = {
     "/tukang-aktif",
     "/tukang-detail",
     "/tukang-riwayat",
+    "/tukang-membership",
+    "/tukang-deposit",
     "/tukang-profil",
     "/tukang-pending",
     "/tukang-rejected",
@@ -44,7 +46,10 @@ const ROLE_ROUTES: Record<AuthRole, AppRoute[]> = {
     "/admin-pengguna",
     "/admin-verifikasi",
     "/admin-pesanan",
+    "/admin-membership",
+    "/admin-deposit",
     "/admin-laporan",
+    "/admin-audit",
     "/admin-pengaturan",
   ],
 };
@@ -122,6 +127,7 @@ function saveStoredRoute(session: AuthSession, path: AppRoute, extra: RouteExtra
 }
 
 function resolveRouteForSession(session: AuthSession, path: AppRoute): AppRoute {
+  if (!session.is_active) return "/akun-nonaktif";
   if (path === "/" || !ROLE_ROUTES[session.role].includes(path)) {
     return session.target;
   }
@@ -329,7 +335,9 @@ export default function Home() {
   // Guard sisi klien: TUKANG pending/rejected hanya boleh akses halaman masing-masing.
   // Server-side protection di proxy.ts juga menerapkan aturan ini.
   let effectivePage: AppRoute = currentPage;
-  if (session.role === "TUKANG") {
+  if (!session.is_active) {
+    effectivePage = "/akun-nonaktif";
+  } else if (session.role === "TUKANG") {
     if (session.approval_status === "pending" && currentPage !== "/tukang-pending") {
       effectivePage = "/tukang-pending";
     } else if (
@@ -356,6 +364,26 @@ export default function Home() {
 
   return (
     <div className="min-h-screen">
+      {effectivePage === "/akun-nonaktif" && (
+        <main className="flex min-h-screen items-center justify-center bg-surface px-4">
+          <div className="w-full max-w-md rounded-2xl border border-outline-variant bg-surface-lowest p-6 text-center shadow-sm">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-red-50 text-error">
+              <span className="material-symbols-outlined text-[24px]">block</span>
+            </div>
+            <h1 className="text-headline-sm text-on-surface">Akun Dinonaktifkan</h1>
+            <p className="mt-2 text-body-sm text-on-surface-variant">
+              Akun Anda sedang dinonaktifkan oleh Admin Tukang O. Hubungi admin untuk mengaktifkan kembali.
+            </p>
+            <button
+              type="button"
+              onClick={() => void navigate("/auth")}
+              className="mt-5 w-full rounded-xl bg-primary px-4 py-2.5 text-label-md font-semibold text-on-primary"
+            >
+              Keluar
+            </button>
+          </div>
+        </main>
+      )}
       {effectivePage === "/" && <DashboardTukang {...tukangProps} view="dashboard" />}
       {effectivePage === "/auth" && <AuthPage onAuthenticated={handleAuthenticated} />}
       {effectivePage === "/pelanggan" && session && (
@@ -381,6 +409,8 @@ export default function Home() {
       {effectivePage === "/tukang-aktif" && <DashboardTukang {...tukangProps} view="aktif" />}
       {effectivePage === "/tukang-detail" && <DashboardTukang {...tukangProps} view="detail" />}
       {effectivePage === "/tukang-riwayat" && <DashboardTukang {...tukangProps} view="riwayat" />}
+      {effectivePage === "/tukang-membership" && <DashboardTukang {...tukangProps} view="membership" />}
+      {effectivePage === "/tukang-deposit" && <DashboardTukang {...tukangProps} view="deposit" />}
       {effectivePage === "/tukang-profil" && <DashboardTukang {...tukangProps} view="profil" />}
       {effectivePage === "/tukang-pending" && session && (
         <TukangPending onNavigate={navigate} user={session} />
@@ -395,7 +425,10 @@ export default function Home() {
       {effectivePage === "/admin-pengguna" && <DashboardAdmin onNavigate={navigate} view="pengguna" user={session} />}
       {effectivePage === "/admin-verifikasi" && <DashboardAdmin onNavigate={navigate} view="verifikasi" user={session} />}
       {effectivePage === "/admin-pesanan" && <DashboardAdmin onNavigate={navigate} view="pesanan" user={session} />}
+      {effectivePage === "/admin-membership" && <DashboardAdmin onNavigate={navigate} view="membership" user={session} />}
+      {effectivePage === "/admin-deposit" && <DashboardAdmin onNavigate={navigate} view="deposit" user={session} />}
       {effectivePage === "/admin-laporan" && <DashboardAdmin onNavigate={navigate} view="laporan" user={session} />}
+      {effectivePage === "/admin-audit" && <DashboardAdmin onNavigate={navigate} view="audit" user={session} />}
       {effectivePage === "/admin-pengaturan" && <DashboardAdmin onNavigate={navigate} view="pengaturan" user={session} />}
 
       {sessionReady && session ? (

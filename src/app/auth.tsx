@@ -15,7 +15,12 @@ export type AuthSession = {
   email: string;
   role: AuthRole;
   approval_status: "pending" | "approved" | "rejected";
+  is_active: boolean;
   target: AppRoute;
+  phone?: string | null;
+  address?: string | null;
+  avatarUrl?: string | null;
+  createdAt?: string | null;
 };
 
 const LEGACY_SESSION_STORAGE_KEY = "tukang-o.session.v1";
@@ -59,7 +64,7 @@ export async function fetchUserProfile(userId: string): Promise<AuthSession | nu
   const supabase = createClient();
   const { data, error } = await supabase
     .from("profiles")
-    .select("id, email, full_name, role, approval_status")
+    .select("id, email, full_name, role, approval_status, is_active, phone, address, avatar_url, created_at")
     .eq("id", userId)
     .single();
 
@@ -78,9 +83,13 @@ export async function fetchUserProfile(userId: string): Promise<AuthSession | nu
     | "approved"
     | "rejected";
 
+  const isActive = data.is_active !== false;
+
   // Hitung target route berdasarkan role dan approval_status
   let target: AppRoute;
-  if (role === "CLIENT") {
+  if (!isActive) {
+    target = "/akun-nonaktif";
+  } else if (role === "CLIENT") {
     target = "/pelanggan";
   } else if (role === "ADMIN") {
     target = "/admin";
@@ -98,7 +107,12 @@ export async function fetchUserProfile(userId: string): Promise<AuthSession | nu
     email: data.email || "",
     role,
     approval_status: approvalStatus,
+    is_active: isActive,
     target,
+    phone: data.phone ?? null,
+    address: data.address ?? null,
+    avatarUrl: data.avatar_url ?? null,
+    createdAt: data.created_at ?? null,
   };
 }
 
@@ -159,6 +173,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
       const profile = await fetchUserProfile(data.user.id);
       if (!profile) {
         setError("Profil pengguna tidak ditemukan. Hubungi administrator.");
+        return;
+      }
+      if (!profile.is_active) {
+        setError("Akun Anda dinonaktifkan oleh Admin. Hubungi admin Tukang O untuk mengaktifkan kembali.");
         return;
       }
 

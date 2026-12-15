@@ -9,28 +9,43 @@ import {
   ORDER_NOTA_MIME_TYPES,
   ORDER_STATUS_LABEL,
   acceptOrder,
+  fetchOrderById,
   formatOrderDate,
   formatOrderSchedule,
   formatRupiah,
   getDateKeyInJakarta,
   parseOrderSchedule,
   submitHandover,
+  proposeOrderPrice,
   uploadOrderNotaPhoto,
   updateOrderWork,
   useOrders,
   type OrderChecklistItem,
   type OrderMaterialNota,
   type OrderStatus,
+  type PriceStatus,
   type ServiceOrder,
 } from "./order-store";
 import type { AuthSession } from "./auth";
+import { createClient } from "@/lib/supabase/client";
 import {
   requestWithdrawal,
   useWallet,
   useWithdrawals,
 } from "./wallet-store";
+import MembershipPanel from "./membership-panel";
+import DepositPanel from "./deposit-panel";
+import {
+  MIN_DEPOSIT_TO_ACCEPT,
+  PLATFORM_FEE,
+  fetchMemberships,
+  fetchWallets,
+  isMembershipActive,
+  membershipStatusLabel,
+  type Membership,
+} from "./finance-store";
 
-type TukangView = "dashboard" | "pesanan" | "aktif" | "detail" | "riwayat" | "profil";
+type TukangView = "dashboard" | "pesanan" | "aktif" | "detail" | "riwayat" | "membership" | "deposit" | "profil";
 type AktifTab = "tindakan" | "jadwal";
 type RiwayatTab = "proyek" | "dompet";
 
@@ -55,6 +70,8 @@ interface JobAktif {
   jadwal: string;
   status: "Berangkat" | "Dikerjakan" | "Menunggu Konfirmasi";
   statusRaw: OrderStatus;
+  priceStatus: PriceStatus;
+  agreedServiceAmount?: number;
   checklist: OrderChecklistItem[];
   notas: OrderMaterialNota[];
   submittedAt?: string;
@@ -174,6 +191,8 @@ const SECTIONS: NavSection[] = [
       { id: "pesanan", path: "/tukang-pesanan", label: "Pesanan Masuk", icon: "inbox" },
       { id: "aktif", path: "/tukang-aktif", label: "Pekerjaan Aktif", icon: "construction" },
       { id: "riwayat", path: "/tukang-riwayat", label: "Riwayat Pekerjaan", icon: "history" },
+      { id: "membership", path: "/tukang-membership", label: "Membership", icon: "workspace_premium" },
+      { id: "deposit", path: "/tukang-deposit", label: "Deposit", icon: "account_balance_wallet" },
     ],
   },
 ];
@@ -275,7 +294,6 @@ export default function DashboardTukang({
   onBackFromDetail,
 }: DashboardTukangProps) {
   const tukang = { id: user.id, name: user.name };
-  const [active, setActive] = useState(true);
   const { orders, refresh } = useOrders();
   const wallet = useWallet(orders, tukang.id);
   const withdrawals = useWithdrawals();
@@ -301,6 +319,7 @@ export default function DashboardTukang({
   const [workSuccess, setWorkSuccess] = useState("");
   const [savingWork, setSavingWork] = useState("");
   const [submittingHandover, setSubmittingHandover] = useState("");
+  const [checkingCompletion, setCheckingCompletion] = useState("");
   const [calendarWeekStartKey, setCalendarWeekStartKey] = useState<string | null>(null);
   const [calendarTodayKey, setCalendarTodayKey] = useState<string | null>(null);
   const notaFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -311,9 +330,12 @@ export default function DashboardTukang({
     items: OrderChecklistItem[];
   } | null>(null);
   const [confirmCompleteModal, setConfirmCompleteModal] = useState<JobAktif | null>(null);
+  const [finalPrice, setFinalPrice] = useState("");
+  const [priceProposalModalJob, setPriceProposalModalJob] = useState<JobAktif | null>(null);
+  const [priceProposalAmount, setPriceProposalAmount] = useState("");
+  const [proposingPrice, setProposingPrice] = useState(false);
   const [withdraw, setWithdraw] = useState({
     nominal: "",
-    bank: "BCA - ****8832 (Bpk. Tukang)",
     customBank: "",
     customNumber: "",
     customName: "",
@@ -324,6 +346,37 @@ export default function DashboardTukang({
   const withdrawKeyRef = useRef("");
   const [acceptError, setAcceptError] = useState("");
   const [acceptingId, setAcceptingId] = useState("");
+  const [membership, setMembership] = useState<Membership | null>(null);
+  const [depositBalance, setDepositBalance] = useState<number | null>(null);
+  const [financeVersion, setFinanceVersion] = useState(0);
+  const [profilForm, setProfilForm] = useState({
+    name: user.name,
+    phone: user.phone ?? "",
+    address: user.address ?? "",
+  });
+  const [profilBusy, setProfilBusy] = useState(false);
+  const [profilError, setProfilError] = useState("");
+  const [profilSuccess, setProfilSuccess] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [memberships, wallets] = await Promise.all([fetchMemberships(), fetchWallets()]);
+        if (cancelled) return;
+        setMembership(memberships[0] ?? null);
+        setDepositBalance(wallets[0]?.balance ?? 0);
+      } catch {
+        if (!cancelled) {
+          setMembership(null);
+          setDepositBalance(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [financeVersion]);
 
   useEffect(() => {
     let active = true;
@@ -379,6 +432,8 @@ export default function DashboardTukang({
       jadwal: formatOrderSchedule(order.schedule),
       status: toAktifStatus(order.status),
       statusRaw: order.status,
+      priceStatus: order.priceStatus,
+      agreedServiceAmount: order.agreedServiceAmount,
       checklist: order.checklist?.length
         ? order.checklist
         : checklistOverrides[order.id] ?? defaultChecklist(order.id),
@@ -387,6 +442,10 @@ export default function DashboardTukang({
     }));
 
   const selectedAktif = jobsAktif.find((job) => job.id === selectedAktifId) ?? null;
+  const membershipActive = isMembershipActive(membership);
+  const activeJobCount = jobsAktif.length;
+  const depositRequired = MIN_DEPOSIT_TO_ACCEPT * (activeJobCount + 1);
+  const depositSufficient = (depositBalance ?? 0) >= depositRequired;
   const detailOrder: ServiceOrder | null = orders.find((order) => order.id === selectedOrderId) ?? null;
   const detailVisible =
     detailOrder && (!detailOrder.tukangId || detailOrder.tukangId === tukang.id);
@@ -416,8 +475,14 @@ export default function DashboardTukang({
         (order.status === "SELESAI" || order.status === "DIBATALKAN"),
     )
     .map((order) => {
-      const gross = order.status === "SELESAI" ? Math.round(order.totalCost) : 0;
-      const commission = order.status === "SELESAI" ? Math.round(gross * 0.1) : 0;
+      const gross =
+        order.status === "SELESAI"
+          ? order.bill
+            ? order.bill.totalAmount
+            : Math.round(order.totalCost)
+          : 0;
+      const commission =
+        order.status === "SELESAI" ? (order.bill ? order.bill.platformFee : PLATFORM_FEE) : 0;
       return {
         id: order.id,
         tanggal: formatOrderDate(order.updatedAt || order.createdAt),
@@ -597,41 +662,138 @@ export default function DashboardTukang({
     }
   };
 
-  const selesaiPekerjaan = () => {
+  const selesaiPekerjaan = async () => {
     const job = selectedAktif;
-    if (!job || submittingHandover) return;
+    if (!job || submittingHandover || checkingCompletion) return;
     setWorkError("");
     setWorkSuccess("");
-    const incomplete = job.checklist.filter((item) => !item.done);
-    if (job.checklist.length === 0 || incomplete.length > 0) {
-      setIncompleteModal({ jobId: job.id, items: job.checklist });
+
+    // Cache UI bisa tertinggal (mis. client baru menyetujui harga di sesi lain),
+    // jadi keputusan penyelesaian selalu memakai data pesanan terbaru dari server.
+    setCheckingCompletion(job.id);
+    try {
+      const fresh = await fetchOrderById(job.id);
+      if (!fresh) {
+        setWorkError("Gagal memuat data pesanan terbaru. Periksa koneksi lalu coba lagi.");
+        return;
+      }
+      if (fresh.tukangId !== tukang.id) {
+        setWorkError("Pesanan ini bukan milik akun tukang yang sedang login.");
+        return;
+      }
+
+      const freshJob: JobAktif = {
+        ...job,
+        status: toAktifStatus(fresh.status),
+        statusRaw: fresh.status,
+        priceStatus: fresh.priceStatus,
+        agreedServiceAmount: fresh.agreedServiceAmount,
+        checklist: fresh.checklist?.length ? fresh.checklist : job.checklist,
+        notas: fresh.notas ?? job.notas,
+        submittedAt: fresh.handover?.submittedAt,
+      };
+
+      if (freshJob.statusRaw === "MENUNGGU_SERAH_TERIMA" || freshJob.statusRaw === "SELESAI") {
+        refresh();
+        setWorkSuccess(
+          freshJob.statusRaw === "SELESAI"
+            ? "Pekerjaan ini sudah selesai."
+            : "Serah terima sudah diajukan sebelumnya. Pelanggan dapat melanjutkan pembayaran.",
+        );
+        return;
+      }
+
+      const incomplete = freshJob.checklist.filter((item) => !item.done);
+      if (freshJob.checklist.length === 0 || incomplete.length > 0) {
+        setIncompleteModal({ jobId: freshJob.id, items: freshJob.checklist });
+        return;
+      }
+
+      // Harga sudah disepakati: lanjutkan langsung ke konfirmasi serah terima
+      if (freshJob.priceStatus === "DISEPAKATI") {
+        const agreed = freshJob.agreedServiceAmount;
+        if (!agreed || !Number.isInteger(agreed) || agreed <= 0) {
+          setWorkError("Harga jasa telah disepakati tetapi nominal tidak tersedia. Muat ulang halaman lalu coba lagi.");
+          return;
+        }
+        setFinalPrice(String(agreed));
+        setConfirmCompleteModal(freshJob);
+        return;
+      }
+
+      // Harga sudah diajukan, menunggu persetujuan pelanggan
+      if (freshJob.priceStatus === "DIAJUKAN") {
+        setWorkError("Harga jasa telah diajukan kepada pelanggan. Tunggu persetujuan pelanggan sebelum mengajukan serah terima.");
+        return;
+      }
+
+      // Harga belum diajukan atau ditolak: tampilkan formulir pengajuan harga
+      setPriceProposalAmount("");
+      setPriceProposalModalJob(freshJob);
+    } catch {
+      setWorkError("Gagal memuat data pesanan terbaru. Periksa koneksi lalu coba lagi.");
+    } finally {
+      setCheckingCompletion("");
+    }
+  };
+
+  const handleProposePrice = async () => {
+    const job = priceProposalModalJob;
+    if (!job || proposingPrice) return;
+
+    const amount = Number(priceProposalAmount.replace(/[^\d]/g, ""));
+    if (!Number.isInteger(amount) || amount <= 0) {
+      setWorkError("Nominal harga jasa harus angka bulat positif.");
       return;
     }
-    setConfirmCompleteModal(job);
+
+    setProposingPrice(true);
+    setWorkError("");
+
+    try {
+      const result = await proposeOrderPrice(job.id, amount, [], "");
+      if (!result.ok) {
+        setWorkError(result.reason);
+        return;
+      }
+      setPriceProposalModalJob(null);
+      setProposingPrice(false);
+      setWorkSuccess("Harga jasa telah diajukan kepada pelanggan. Tunggu persetujuan pelanggan sebelum mengajukan serah terima.");
+    } catch {
+      setProposingPrice(false);
+      setWorkError("Gagal mengajukan harga jasa. Silakan coba lagi.");
+    }
   };
 
   const confirmSelesaiPekerjaan = async () => {
     const job = confirmCompleteModal;
     if (!job || submittingHandover) return;
+    const serviceAmount = Number(finalPrice.replace(/[^\d]/g, ""));
+    if (!Number.isInteger(serviceAmount) || serviceAmount <= 0) {
+      setWorkError("Harga jasa final wajib diisi dengan angka positif.");
+      return;
+    }
+    const agreed = job.agreedServiceAmount;
+    if (typeof agreed === "number" && serviceAmount !== agreed) {
+      setWorkError(`Nominal harus sama dengan harga jasa yang telah disepakati (${formatRp(agreed)}).`);
+      return;
+    }
     setWorkError("");
     setWorkSuccess("");
     setSubmittingHandover(job.id);
     try {
-      const result = await submitHandover(job.id, tukang, {
-        checklist: job.checklist,
-        notas: job.notas,
-      });
+      const result = await submitHandover(job.id, serviceAmount);
       if (!result.ok) {
         setWorkError(result.reason);
         return;
       }
       refresh();
+      setFinanceVersion((value) => value + 1);
       setConfirmCompleteModal(null);
-      setWorkSuccess(
-        result.alreadySubmitted
-          ? "Pengajuan serah terima sudah tersimpan sebelumnya."
-          : "Pekerjaan diajukan untuk serah terima. Pelanggan akan melihat status MENUNGGU SERAH TERIMA.",
-      );
+      const successMsg = result.alreadySubmitted
+        ? "Pengajuan serah terima sudah tersimpan sebelumnya."
+        : `Pekerjaan diajukan. Tagihan pelanggan ${formatRp(serviceAmount + PLATFORM_FEE)} (jasa ${formatRp(serviceAmount)} + layanan ${formatRp(PLATFORM_FEE)}). Pelanggan akan transfer ke rekening platform; admin memverifikasi sebelum pesanan selesai.`;
+      setWorkSuccess(successMsg);
     } catch {
       setWorkError("Gagal mengajukan penyelesaian pekerjaan. Silakan coba lagi.");
     } finally {
@@ -667,14 +829,11 @@ export default function DashboardTukang({
       return;
     }
 
-    const account =
-      withdraw.bank === "Rekening Baru"
-        ? [withdraw.customBank.trim(), withdraw.customNumber.trim(), withdraw.customName.trim()]
-            .filter(Boolean)
-            .join(" - ")
-        : withdraw.bank;
-    if (!account) {
-      setWithdrawError("Data rekening tujuan wajib diisi.");
+    const account = [withdraw.customBank.trim(), withdraw.customNumber.trim(), withdraw.customName.trim()]
+      .filter(Boolean)
+      .join(" - ");
+    if (!withdraw.customBank.trim() || !withdraw.customNumber.trim() || !withdraw.customName.trim()) {
+      setWithdrawError("Bank, nomor rekening, dan nama pemilik wajib diisi.");
       return;
     }
     if (withdrawing) return;
@@ -685,10 +844,8 @@ export default function DashboardTukang({
     setWithdrawing(true);
     try {
       const result = await requestWithdrawal({
-        tukangId: tukang.id,
         amount,
         account,
-        earnings: wallet.earnings,
         idempotencyKey: withdrawKeyRef.current,
       });
       if (!result.ok) {
@@ -749,12 +906,11 @@ export default function DashboardTukang({
           right={
             <div className="flex items-center gap-3 rounded-2xl bg-white/10 p-2 backdrop-blur-sm">
               <div className="flex items-center gap-2 px-2">
-                <span className={`h-2.5 w-2.5 rounded-full ${active ? "bg-kuning-utama" : "bg-white/50"}`} />
-                <span className="text-[13px] font-medium">{active ? "Siap menerima pesanan" : "Mode istirahat"}</span>
+                <span className={`h-2.5 w-2.5 rounded-full ${membershipActive && depositSufficient ? "bg-kuning-utama" : "bg-white/50"}`} />
+                <span className="text-[13px] font-medium">
+                  {membershipActive && depositSufficient ? "Siap menerima pesanan" : "Belum siap menerima pesanan"}
+                </span>
               </div>
-              <button type="button" onClick={() => setActive((p) => !p)} className="rounded-xl bg-kuning-utama px-3 py-2 text-[12px] font-semibold text-on-surface hover:brightness-95">
-                {active ? "Ubah Status" : "Aktifkan"}
-              </button>
             </div>
           }
         />
@@ -776,6 +932,27 @@ export default function DashboardTukang({
               <p className="mt-2 text-[12px] text-on-surface-variant">{card.note}</p>
             </div>
           ))}
+        </section>
+
+        <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className={`rounded-2xl border p-5 shadow-sm ${membershipActive ? "border-primary/20 bg-hijau-muda/40" : "border-accent/40 bg-kuning-lembut/40"}`}>
+            <p className="text-[12px] font-medium uppercase tracking-wider text-on-surface-variant">Membership</p>
+            <p className={`mt-1 text-[1.15rem] font-bold ${membershipActive ? "text-primary" : "text-warning"}`}>{membershipStatusLabel(membership)}</p>
+            <p className="text-[12px] text-on-surface-variant">Berakhir: {membership?.expiresAt ? formatOrderDate(membership.expiresAt) : "-"}</p>
+            <button type="button" onClick={() => onNavigate("/tukang-membership")} className="mt-3 rounded-lg bg-primary px-3 py-1.5 text-[12px] font-semibold text-on-primary">Kelola Membership</button>
+          </div>
+          <div className="rounded-2xl border border-outline-variant/60 bg-surface-lowest p-5 shadow-sm">
+            <p className="text-[12px] font-medium uppercase tracking-wider text-on-surface-variant">Saldo Deposit</p>
+            <p className="mt-1 text-[1.15rem] font-bold text-primary">{formatRp(depositBalance ?? 0)}</p>
+            <p className="text-[12px] text-on-surface-variant">Direservasi: {formatRp(MIN_DEPOSIT_TO_ACCEPT * activeJobCount)} • Tersedia: {formatRp(Math.max(0, (depositBalance ?? 0) - MIN_DEPOSIT_TO_ACCEPT * activeJobCount))}</p>
+            <button type="button" onClick={() => onNavigate("/tukang-deposit")} className="mt-3 rounded-lg bg-primary px-3 py-1.5 text-[12px] font-semibold text-on-primary">Kelola Deposit</button>
+          </div>
+          <div className="rounded-2xl border border-outline-variant/60 bg-surface-lowest p-5 shadow-sm">
+            <p className="text-[12px] font-medium uppercase tracking-wider text-on-surface-variant">Biaya Layanan</p>
+            <p className="mt-1 text-[1.15rem] font-bold text-on-surface">{formatRp(PLATFORM_FEE)} / transaksi</p>
+            <p className="text-[12px] text-on-surface-variant">Dipotong dari deposit setelah admin memverifikasi transfer pelanggan.</p>
+            <button type="button" onClick={() => onNavigate("/tukang-deposit")} className="mt-3 rounded-lg border border-outline-variant px-3 py-1.5 text-[12px] font-semibold text-on-surface">Riwayat Deposit & Biaya</button>
+          </div>
         </section>
 
         <section className="rounded-2xl border border-outline-variant/60 bg-surface-lowest p-5 shadow-sm sm:p-6">
@@ -835,6 +1012,19 @@ export default function DashboardTukang({
       <div className="mx-auto w-full max-w-[1400px] space-y-6 p-4 sm:p-6 lg:p-8 animate-fade-in">
         <PageHeader module="Pesanan" title="Pesanan Masuk" subtitle="Tinjau permintaan baru dan terima pekerjaan yang sesuai." />
         {acceptError ? <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-body-sm text-error">{acceptError}</div> : null}
+        {!membershipActive || !depositSufficient ? (
+          <div className="rounded-xl border border-accent/50 bg-kuning-lembut px-4 py-3 text-body-sm">
+            <p className="font-semibold text-on-surface">Syarat menerima pekerjaan belum terpenuhi</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-on-surface-variant">
+              {!membershipActive ? <li>Membership belum aktif (status: {membershipStatusLabel(membership)}).</li> : null}
+              {!depositSufficient ? <li>Saldo deposit kurang: dibutuhkan {formatRp(depositRequired)} untuk {activeJobCount + 1} pekerjaan aktif, saldo {formatRp(depositBalance ?? 0)}.</li> : null}
+            </ul>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {!membershipActive ? <button type="button" onClick={() => onNavigate("/tukang-membership")} className="rounded-lg bg-primary px-3 py-1.5 text-[12px] font-semibold text-on-primary">Kelola Membership</button> : null}
+              {!depositSufficient ? <button type="button" onClick={() => onNavigate("/tukang-deposit")} className="rounded-lg bg-primary px-3 py-1.5 text-[12px] font-semibold text-on-primary">Top-up Deposit</button> : null}
+            </div>
+          </div>
+        ) : null}
         <section className="rounded-2xl border border-outline-variant/60 bg-surface-lowest shadow-sm">
           <div className="flex flex-col justify-between gap-3 border-b border-outline-variant/60 p-5 sm:flex-row sm:items-center">
             <div>
@@ -1051,12 +1241,12 @@ export default function DashboardTukang({
             </div>
 
             <div className="flex flex-wrap gap-2 rounded-2xl border border-outline-variant/60 bg-surface-low/40 p-5">
-              <button type="button" onClick={selesaiPekerjaan} disabled={Boolean(submittingHandover || activeJob.submittedAt || activeJob.statusRaw === "SELESAI")} className="border border-outline-variant/70 bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary rounded-xl shadow-sm disabled:cursor-not-allowed disabled:opacity-60">
-                {submittingHandover === activeJob.id ? "Mengajukan..." : activeJob.statusRaw === "SELESAI" ? "Pekerjaan Selesai" : activeJob.submittedAt ? "Sudah Diajukan" : "Tandai Pekerjaan Selesai"}
+              <button type="button" onClick={() => void selesaiPekerjaan()} disabled={Boolean(submittingHandover || checkingCompletion || activeJob.submittedAt || activeJob.statusRaw === "SELESAI")} className="border border-outline-variant/70 bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary rounded-xl shadow-sm disabled:cursor-not-allowed disabled:opacity-60">
+                {checkingCompletion === activeJob.id ? "Memeriksa Status..." : submittingHandover === activeJob.id ? "Mengajukan..." : activeJob.statusRaw === "SELESAI" ? "Pekerjaan Selesai" : activeJob.submittedAt ? "Sudah Diajukan" : "Tandai Pekerjaan Selesai"}
               </button>
-              <button type="button" onClick={() => setHandoverModalJob(activeJob)} className="border border-outline-variant/70 bg-kuning-utama px-4 py-2.5 text-[13px] font-semibold text-on-surface rounded-xl shadow-sm">Tampilkan QRIS Serah Terima</button>
+              <button type="button" onClick={() => setHandoverModalJob(activeJob)} className="border border-outline-variant/70 bg-kuning-utama px-4 py-2.5 text-[13px] font-semibold text-on-surface rounded-xl shadow-sm">Informasi Serah Terima</button>
               {activeJob.statusRaw === "MENUNGGU_SERAH_TERIMA" && activeJob.submittedAt ? (
-                <p className="w-full text-[12px] text-warning">Diajukan pada {formatOrderDate(activeJob.submittedAt)}. Menunggu konfirmasi pelanggan.</p>
+                <p className="w-full text-[12px] text-warning">Diajukan pada {formatOrderDate(activeJob.submittedAt)}. Pelanggan akan transfer ke rekening platform; admin memverifikasi pembayaran sebelum pesanan selesai.</p>
               ) : activeJob.statusRaw === "SELESAI" ? (
                 <p className="w-full text-[12px] text-primary">Pekerjaan telah dikonfirmasi selesai.</p>
               ) : (
@@ -1178,6 +1368,31 @@ export default function DashboardTukang({
               <p className="font-semibold">{confirmCompleteModal.id} • {confirmCompleteModal.pelanggan}</p>
               <p className="mt-1 text-on-surface-variant">{confirmCompleteModal.checklist.length} prosedur wajib telah selesai.</p>
             </div>
+            <label className="mt-4 block text-[13px]">
+              <span className="mb-1 block font-semibold text-on-surface">Harga Jasa Final (Rp)</span>
+              <input
+                value={finalPrice}
+                onChange={(event) => setFinalPrice(event.target.value)}
+                inputMode="numeric"
+                placeholder="Contoh: 100000"
+                readOnly={typeof confirmCompleteModal.agreedServiceAmount === "number" && confirmCompleteModal.agreedServiceAmount > 0}
+                className="w-full rounded-xl border border-outline-variant/70 bg-surface-lowest px-3 py-2"
+              />
+              {typeof confirmCompleteModal.agreedServiceAmount === "number" && confirmCompleteModal.agreedServiceAmount > 0 ? (
+                <p className="mt-1 text-[11px] text-on-surface-variant">Nominal mengikuti harga yang telah disetujui pelanggan dan tidak dapat diubah.</p>
+              ) : null}
+            </label>
+            {(() => {
+              const service = Number(finalPrice.replace(/[^\d]/g, "")) || 0;
+              return (
+                <div className="mt-2 rounded-xl border border-dashed border-primary-strong/40 bg-surface-low p-3 text-[13px]">
+                  <div className="flex justify-between"><span>Harga jasa</span><b>{formatRp(service)}</b></div>
+                  <div className="flex justify-between"><span>Biaya layanan aplikasi</span><b>{formatRp(PLATFORM_FEE)}</b></div>
+                  <div className="flex justify-between border-t border-primary-strong/30 pt-1 font-bold text-primary-strong"><span>Total tagihan pelanggan</span><b>{formatRp(service + PLATFORM_FEE)}</b></div>
+                  <p className="mt-1 text-[11px] text-on-surface-variant">Pelanggan transfer total tagihan ke rekening platform; admin memverifikasi pembayaran.</p>
+                </div>
+              );
+            })()}
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button type="button" onClick={() => setConfirmCompleteModal(null)} className="rounded-xl border border-outline-variant/70 px-4 py-2.5 text-[13px] font-semibold text-on-surface hover:bg-surface-low">Periksa Kembali</button>
               <button type="button" disabled={Boolean(submittingHandover)} onClick={() => void confirmSelesaiPekerjaan()} className="rounded-xl bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary hover:bg-primary-strong disabled:opacity-60">
@@ -1202,17 +1417,60 @@ export default function DashboardTukang({
               {handoverModalJob.submittedAt ? <p><span className="text-on-surface-variant">Diajukan:</span> {formatOrderDate(handoverModalJob.submittedAt)}</p> : null}
               <div className="mt-3 rounded-xl border border-dashed border-outline-variant/70 bg-surface-low/40 p-5 text-center">
                 <span className="material-symbols-outlined text-[36px] text-primary">payments</span>
-                <p className="mt-2 font-semibold text-on-surface">Pembayaran Digital Belum Tersedia</p>
-                <p className="mt-1 text-body-sm text-on-surface-variant">Integrasi pembayaran digital belum aktif. Gunakan konfirmasi serah terima untuk menyelesaikan pekerjaan.</p>
+                <p className="mt-2 font-semibold text-on-surface">Pembayaran Transfer</p>
+                <p className="mt-1 text-body-sm text-on-surface-variant">Pelanggan transfer total tagihan (harga jasa final + biaya layanan) ke rekening platform. Admin memverifikasi bukti transfer sebelum pesanan selesai dan pendapatan jasa masuk ke saldo Anda.</p>
               </div>
-              <p className="text-body-sm text-on-surface-variant">Pelanggan perlu melakukan Konfirmasi Serah Terima pada menu Pesanan Saya setelah checklist dan nota tersimpan.</p>
+              <p className="text-body-sm text-on-surface-variant">Anda tidak perlu mengonfirmasi pembayaran. Pantau status pesanan; pesanan selesai setelah admin menyetujui transfer pelanggan.</p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {priceProposalModalJob ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true" aria-label="Ajukan Harga Jasa">
+          <div className="w-full max-w-lg rounded-2xl border border-outline-variant/60 bg-surface-lowest p-6 shadow-xl animate-fade-in">
+            <div className="flex items-center justify-between border-b border-outline-variant/60 pb-3">
+              <h2 className="text-[1.15rem] font-semibold text-on-surface">Ajukan Harga Jasa</h2>
+              <button type="button" aria-label="Tutup pengajuan harga" onClick={() => setPriceProposalModalJob(null)} className="rounded-lg p-1.5 text-on-surface-variant hover:bg-surface-low"><span className="material-symbols-outlined">close</span></button>
+            </div>
+            <div className="mt-4 space-y-2 text-[13px] text-on-surface">
+              <p><span className="text-on-surface-variant">ID Pesanan:</span> <span className="font-semibold">{priceProposalModalJob.id}</span></p>
+              <p><span className="text-on-surface-variant">Pelanggan:</span> <span className="font-semibold">{priceProposalModalJob.pelanggan}</span></p>
+              <p className="text-body-sm text-on-surface-variant">Masukkan harga jasa akhir yang telah disepakati bersama pelanggan. Nominal ini akan diajukan untuk disetujui pelanggan sebelum serah terima dapat dilanjutkan.</p>
+              <label className="mt-3 block text-[13px]">
+                <span className="mb-1 block font-semibold text-on-surface">Nominal Harga Jasa (Rp)</span>
+                <input
+                  value={priceProposalAmount}
+                  onChange={(event) => setPriceProposalAmount(event.target.value)}
+                  inputMode="numeric"
+                  placeholder="Contoh: 100000"
+                  className="w-full rounded-xl border border-outline-variant/70 bg-surface-lowest px-3 py-2"
+                  disabled={proposingPrice}
+                />
+              </label>
+              {(() => {
+                const amount = Number(priceProposalAmount.replace(/[^\d]/g, "")) || 0;
+                return (
+                  <div className="mt-2 rounded-xl border border-dashed border-primary-strong/40 bg-surface-low p-3 text-[13px]">
+                    <div className="flex justify-between"><span>Harga jasa</span><b>{formatRp(amount)}</b></div>
+                    <div className="flex justify-between"><span>Biaya layanan aplikasi</span><b>{formatRp(PLATFORM_FEE)}</b></div>
+                    <div className="flex justify-between border-t border-primary-strong/30 pt-1 font-bold text-primary-strong"><span>Total tagihan pelanggan</span><b>{formatRp(amount + PLATFORM_FEE)}</b></div>
+                  </div>
+                );
+              })()}
+            </div>
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setPriceProposalModalJob(null)} disabled={proposingPrice} className="rounded-xl border border-outline-variant/70 px-4 py-2.5 text-[13px] font-semibold text-on-surface hover:bg-surface-low disabled:opacity-60">Batal</button>
+              <button type="button" disabled={proposingPrice} onClick={() => void handleProposePrice()} className={proposingPrice ? "rounded-xl bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary hover:bg-primary-strong disabled:opacity-60 cursor-not-allowed" : "rounded-xl bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary hover:bg-primary-strong disabled:opacity-60"}>
+                {proposingPrice ? "Mengajukan..." : "Ajukan Harga"}
+              </button>
             </div>
           </div>
         </div>
       ) : null}
     </div>
-    );
-  };
+  );
+};
   const renderRiwayat = () => (
     <div className="mx-auto w-full max-w-[1400px] space-y-6 p-4 sm:p-6 lg:p-8 animate-fade-in">
       <PageHeader module="Riwayat" title="Riwayat Pekerjaan" subtitle="Pantau riwayat proyek, ulasan pelanggan, dan pengelolaan dompet." />
@@ -1266,7 +1524,7 @@ export default function DashboardTukang({
               </table>
             </div>
           </div>
-          <p className="text-label-sm text-on-surface-variant">Data riwayat dan nominal dihitung dari pesanan tersimpan. Komisi platform 10% dari total pekerjaan selesai.</p>
+          <p className="text-label-sm text-on-surface-variant">Data riwayat dan nominal dihitung dari pesanan tersimpan. Biaya layanan platform Rp2.000 per pekerjaan selesai.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
@@ -1274,7 +1532,7 @@ export default function DashboardTukang({
             <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
               <p className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Saldo Siap Ditarik</p>
               <p className="text-headline-lg font-bold text-primary-strong">{formatRp(wallet.available)}</p>
-              <p className="mt-1 text-body-sm text-on-surface-variant">Dana escrow tertahan: <span className="font-bold text-primary-strong">{formatRp(wallet.held)}</span></p>
+              <p className="mt-1 text-body-sm text-on-surface-variant">Penarikan menunggu: <span className="font-bold text-primary-strong">{formatRp(wallet.held)}</span></p>
               <div className="mt-3 grid grid-cols-2 gap-2 text-body-sm">
                 <div className="border border-primary-strong/30 bg-surface-low p-2">
                   <p className="text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Total Pendapatan</p>
@@ -1285,7 +1543,7 @@ export default function DashboardTukang({
                   <p className="font-bold text-primary-strong">{formatRp(wallet.withdrawn)}</p>
                 </div>
               </div>
-              <p className="mt-2 text-label-sm text-on-surface-variant">Saldo dihitung dari pesanan selesai (komisi 10%) dan status penarikan yang tersimpan.</p>
+              <p className="mt-2 text-label-sm text-on-surface-variant">Saldo pendapatan berasal dari nilai jasa pesanan transfer yang telah diverifikasi admin. Biaya layanan Rp2.000 dipotong dari saldo deposit, bukan dari pendapatan. Pesanan tunai historis tidak dihitung ulang.</p>
             </div>
             <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
               <p className="mb-2 text-[13px] font-semibold text-on-surface">Form Penarikan Dana</p>
@@ -1296,30 +1554,23 @@ export default function DashboardTukang({
                   <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nominal Penarikan</span>
                   <input value={withdraw.nominal} onChange={(e) => setWithdraw((p) => ({ ...p, nominal: e.target.value }))} placeholder="Contoh: Rp 200.000" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
                 </label>
-                <label className="block text-body-sm">
-                  <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Rekening Tujuan</span>
-                  <select value={withdraw.bank} onChange={(e) => setWithdraw((p) => ({ ...p, bank: e.target.value }))} className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2">
-                    <option>BCA - ****8832 (Bpk. Tukang)</option>
-                    <option>BRI - ****1204 (Bpk. Tukang)</option>
-                    <option>Rekening Baru</option>
-                  </select>
-                </label>
-                {withdraw.bank === "Rekening Baru" ? (
-                  <div className="space-y-3 border border-primary-strong/30 bg-surface-low p-3">
-                    <label className="block text-body-sm">
-                      <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Bank</span>
-                      <input value={withdraw.customBank} onChange={(e) => setWithdraw((p) => ({ ...p, customBank: e.target.value }))} placeholder="Contoh: BNI" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
-                    </label>
-                    <label className="block text-body-sm">
-                      <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nomor Rekening</span>
-                      <input value={withdraw.customNumber} onChange={(e) => setWithdraw((p) => ({ ...p, customNumber: e.target.value }))} placeholder="Contoh: 1234567890" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
-                    </label>
-                    <label className="block text-body-sm">
-                      <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nama Pemilik</span>
-                      <input value={withdraw.customName} onChange={(e) => setWithdraw((p) => ({ ...p, customName: e.target.value }))} placeholder="Contoh: Budi Santoso" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
-                    </label>
-                  </div>
-                ) : null}
+                <div className="rounded-xl border border-primary-strong/30 bg-surface-low px-3 py-2 text-body-sm text-on-surface-variant">
+                  Isi rekening tujuan penarikan. Data rekening tidak disimpan sebagai pilihan palsu; admin memverifikasi nomor dan nama pemilik.
+                </div>
+                <div className="space-y-3 border border-primary-strong/30 bg-surface-low p-3">
+                  <label className="block text-body-sm">
+                    <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Bank</span>
+                    <input value={withdraw.customBank} onChange={(e) => setWithdraw((p) => ({ ...p, customBank: e.target.value }))} placeholder="Contoh: BNI" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
+                  </label>
+                  <label className="block text-body-sm">
+                    <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nomor Rekening</span>
+                    <input value={withdraw.customNumber} onChange={(e) => setWithdraw((p) => ({ ...p, customNumber: e.target.value }))} placeholder="Contoh: 1234567890" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
+                  </label>
+                  <label className="block text-body-sm">
+                    <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Nama Pemilik</span>
+                    <input value={withdraw.customName} onChange={(e) => setWithdraw((p) => ({ ...p, customName: e.target.value }))} placeholder="Contoh: Budi Santoso" className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2" />
+                  </label>
+                </div>
                 <button type="submit" disabled={withdrawing} className="w-full border border-outline-variant/70 bg-primary px-4 py-2.5 text-[13px] font-semibold text-on-primary rounded-xl shadow-sm disabled:cursor-not-allowed disabled:opacity-60">
                   {withdrawing ? "Mengajukan..." : "Ajukan Penarikan"}
                 </button>
@@ -1363,6 +1614,12 @@ export default function DashboardTukang({
                         </div>
                         {item.status === "MENUNGGU" ? (
                           <p className="mt-2 text-[12px] text-on-surface-variant">Menunggu persetujuan admin.</p>
+                        ) : null}
+                        {item.status === "DISETUJUI" && !item.reviewedBy ? (
+                          <p className="mt-2 text-[12px] text-warning">Histori lama: tidak mengurangi saldo pendapatan baru karena belum memiliki catatan ledger.</p>
+                        ) : null}
+                        {item.status === "DITOLAK" && item.rejectionReason ? (
+                          <p className="mt-2 text-[12px] text-error">Alasan: {item.rejectionReason}</p>
                         ) : null}
                       </div>
                     ))
@@ -1442,7 +1699,7 @@ export default function DashboardTukang({
             <div className="border border-primary-strong/30 bg-surface-low p-2 md:col-span-2"><p className="text-label-sm text-on-surface-variant">Alamat</p><p className="font-semibold text-primary-strong">{detailOrder.address}</p></div>
             <div className="border border-primary-strong/30 bg-surface-low p-2 md:col-span-2"><p className="text-label-sm text-on-surface-variant">Deskripsi</p><p className="font-semibold text-primary-strong">{detailOrder.description}</p></div>
             <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Tukang Ditugaskan</p><p className="font-semibold text-primary-strong">{detailOrder.tukangName ?? "Belum ditugaskan"}</p></div>
-            <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Total Biaya</p><p className="font-bold text-primary-strong">{formatRp(detailOrder.totalCost)}</p></div>
+            <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Total Biaya</p><p className="font-bold text-primary-strong">{formatRp(detailOrder.bill ? detailOrder.bill.totalAmount : detailOrder.totalCost)}</p></div>
           </div>
           <div className="mt-4">
             <p className="mb-2 text-[13px] font-semibold text-on-surface">Rincian Biaya</p>
@@ -1487,65 +1744,132 @@ export default function DashboardTukang({
     );
   };
 
-  const renderProfil = () => (
+  const saveProfil = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (profilBusy) return;
+    const name = profilForm.name.trim();
+    if (name.length < 3) {
+      setProfilError("Nama lengkap minimal 3 karakter.");
+      return;
+    }
+    setProfilBusy(true);
+    setProfilError("");
+    setProfilSuccess("");
+    const supabase = createClient();
+    const { error } = await supabase
+      .from("profiles")
+      .update({
+        full_name: name,
+        phone: profilForm.phone.trim() || null,
+        address: profilForm.address.trim() || null,
+      })
+      .eq("id", user.id);
+    setProfilBusy(false);
+    if (error) {
+      setProfilError(error.message);
+      return;
+    }
+    setProfilSuccess("Profil tersimpan. Muat ulang halaman untuk memperbarui nama di seluruh panel.");
+  };
 
-    <div className="mx-auto w-full max-w-[1400px] space-y-6 p-4 sm:p-6 lg:p-8 animate-fade-in">
-      <PageHeader module="PROFIL" title="Profil & Portofolio Tukang" subtitle="Informasi mitra, sertifikasi, dan dokumentasi pekerjaan. Diakses via Topbar." />
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <div className="xl:col-span-4 space-y-4">
-          <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-            <div className="mb-3 flex items-center gap-3">
-              <div className="flex h-16 w-16 items-center justify-center rounded-full bg-primary text-on-primary"><span className="material-symbols-outlined text-[32px]">construction</span></div>
-              <div>
-                <p className="text-headline-sm text-primary-strong">{user.name}</p>
-                <p className="text-label-sm text-on-surface-variant">ID: {user.id.slice(0, 8)} • Mitra Terverifikasi</p>
+  const renderProfil = () => {
+    const myOrders = orders.filter((order) => order.tukangId === tukang.id);
+    const completed = myOrders.filter((order) => order.status === "SELESAI");
+    const ratings = completed
+      .map((order) => order.review?.rating)
+      .filter((rating): rating is number => typeof rating === "number");
+    const avgRating = ratings.length
+      ? (ratings.reduce((sum, rating) => sum + rating, 0) / ratings.length).toFixed(1)
+      : "-";
+    const skills = [...new Set(myOrders.map((order) => order.categoryLabel))];
+    const joined = user.createdAt ? formatOrderDate(user.createdAt) : "-";
+    const verified = user.approval_status === "approved";
+
+    return (
+      <div className="mx-auto w-full max-w-[1400px] space-y-6 p-4 sm:p-6 lg:p-8 animate-fade-in">
+        <PageHeader module="PROFIL" title="Profil & Portofolio Tukang" subtitle="Informasi mitra dan dokumentasi pekerjaan. Diakses via Topbar." />
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+          <div className="xl:col-span-4 space-y-4">
+            <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
+              <div className="mb-3 flex items-center gap-3">
+                <div className="flex h-16 w-16 items-center justify-center rounded-full bg-primary text-on-primary"><span className="material-symbols-outlined text-[32px]">construction</span></div>
+                <div>
+                  <p className="text-headline-sm text-primary-strong">{user.name}</p>
+                  <p className="text-label-sm text-on-surface-variant">ID: {user.id.slice(0, 8)} • {verified ? "Mitra Terverifikasi" : "Menunggu Verifikasi"}</p>
+                </div>
+              </div>
+              <div className="space-y-2 text-body-sm">
+                <div className="flex justify-between gap-3 border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Keahlian</span><span className="text-right font-semibold text-primary-strong">{skills.length ? skills.join(", ") : "Belum ada riwayat"}</span></div>
+                <div className="flex justify-between gap-3 border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Area Layanan</span><span className="text-right font-semibold text-primary-strong">{user.address || "-"}</span></div>
+                <div className="flex justify-between gap-3 border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Pekerjaan Selesai</span><span className="font-semibold text-primary-strong">{completed.length}</span></div>
+                <div className="flex justify-between gap-3"><span className="text-on-surface-variant">Rating</span><span className="font-semibold text-primary-strong">{avgRating} / 5.0 ({ratings.length} ulasan)</span></div>
               </div>
             </div>
-            <div className="space-y-2 text-body-sm">
-              <div className="flex justify-between border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Keahlian</span><span className="font-semibold text-primary-strong">Listrik, Pipa, Atap</span></div>
-              <div className="flex justify-between border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Area Layanan</span><span className="font-semibold text-primary-strong">Jakarta, Depok, Bekasi</span></div>
-              <div className="flex justify-between border-b border-primary-strong/20 pb-1"><span className="text-on-surface-variant">Radius Jangkauan</span><span className="font-semibold text-primary-strong">15 km</span></div>
-              <div className="flex justify-between"><span className="text-on-surface-variant">Rating</span><span className="font-semibold text-primary-strong">4.8 / 5.0 (126 ulasan)</span></div>
+            <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
+              <p className="mb-2 text-[13px] font-semibold text-on-surface">Status Akun</p>
+              <ul className="space-y-1 text-body-sm">
+                <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">verified_user</span>{verified ? "Akun disetujui admin" : "Menunggu persetujuan admin"}</li>
+                <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">toggle_on</span>{user.is_active ? "Akun aktif" : "Akun dinonaktifkan"}</li>
+                <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">mail</span>{user.email}</li>
+              </ul>
             </div>
           </div>
-          <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-            <p className="mb-2 text-[13px] font-semibold text-on-surface">Sertifikasi & Identitas</p>
-            <ul className="space-y-1 text-body-sm">
-              <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">verified</span>KTP Terverifikasi</li>
-              <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">workspace_premium</span>Sertifikasi BNSP - Teknisi Listrik</li>
-              <li className="flex items-center gap-2"><span className="material-symbols-outlined text-[18px] text-primary-strong">health_and_safety</span>Pelatihan K3 Konstruksi</li>
-            </ul>
-          </div>
-        </div>
-        <div className="xl:col-span-8 space-y-4">
-          <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-            <p className="mb-2 text-[13px] font-semibold text-on-surface">Biodata Mitra</p>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-body-sm">
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Nama Lengkap</p><p className="font-semibold">{user.name}</p></div>
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Email</p><p className="font-semibold">{user.email}</p></div>
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">No. Telepon</p><p className="font-semibold">0812-0000-8812</p></div>
-              <div className="border border-primary-strong/30 bg-surface-low p-2"><p className="text-label-sm text-on-surface-variant">Bergabung</p><p className="font-semibold">Januari 2023</p></div>
-            </div>
-          </div>
-          <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
-            <p className="mb-2 text-[13px] font-semibold text-on-surface">Galeri Dokumentasi Pekerjaan (Sebelum / Sesudah)</p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {[{ t: "Perbaikan Atap Bocor", b: "Genteng retak, rembes" , a: "Genteng diganti, anti rembes" }, { t: "Instalasi Stop Kontak", b: "Kabel terbuka, tidak aman", a: "Rapi, MCB terlabel" }].map((g, i) => (
-                <div key={i} className="border border-primary-strong bg-surface-low p-2">
-                  <p className="mb-2 text-[12px] font-semibold text-primary">{g.t}</p>
-                  <div className="grid grid-cols-2 gap-2 text-label-sm">
-                    <div className="border border-dashed border-primary-strong/50 bg-surface-lowest p-3 text-center"><p className="font-bold">SEBELUM</p><p className="text-on-surface-variant">{g.b}</p></div>
-                    <div className="border border-dashed border-primary-strong/50 bg-surface-lowest p-3 text-center"><p className="font-bold">SESUDAH</p><p className="text-on-surface-variant">{g.a}</p></div>
-                  </div>
+          <div className="xl:col-span-8 space-y-4">
+            <form onSubmit={saveProfil} className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
+              <p className="mb-2 text-[13px] font-semibold text-on-surface">Kelola Profil</p>
+              {profilError ? <p role="alert" className="mb-2 border border-red-200 bg-red-50 px-3 py-2 text-body-sm text-error">{profilError}</p> : null}
+              {profilSuccess ? <p role="status" className="mb-2 border border-primary/20 bg-hijau-muda px-3 py-2 text-body-sm text-primary">{profilSuccess}</p> : null}
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-body-sm">
+                <label className="border border-primary-strong/30 bg-surface-low p-2">
+                  <span className="block text-label-sm text-on-surface-variant">Nama Lengkap</span>
+                  <input value={profilForm.name} onChange={(event) => setProfilForm((prev) => ({ ...prev, name: event.target.value }))} className="mt-1 w-full bg-transparent font-semibold outline-none" />
+                </label>
+                <label className="border border-primary-strong/30 bg-surface-low p-2">
+                  <span className="block text-label-sm text-on-surface-variant">Email (tidak dapat diubah)</span>
+                  <span className="font-semibold">{user.email}</span>
+                </label>
+                <label className="border border-primary-strong/30 bg-surface-low p-2">
+                  <span className="block text-label-sm text-on-surface-variant">No. Telepon</span>
+                  <input value={profilForm.phone} onChange={(event) => setProfilForm((prev) => ({ ...prev, phone: event.target.value }))} inputMode="tel" placeholder="0812..." className="mt-1 w-full bg-transparent font-semibold outline-none" />
+                </label>
+                <label className="border border-primary-strong/30 bg-surface-low p-2">
+                  <span className="block text-label-sm text-on-surface-variant">Alamat Layanan</span>
+                  <input value={profilForm.address} onChange={(event) => setProfilForm((prev) => ({ ...prev, address: event.target.value }))} placeholder="Kota / area layanan" className="mt-1 w-full bg-transparent font-semibold outline-none" />
+                </label>
+                <div className="border border-primary-strong/30 bg-surface-low p-2">
+                  <span className="block text-label-sm text-on-surface-variant">Bergabung</span>
+                  <span className="font-semibold">{joined}</span>
                 </div>
-              ))}
+                <div className="flex items-end justify-end p-2">
+                  <button type="submit" disabled={profilBusy} className="rounded-lg bg-primary px-4 py-2 text-[13px] font-semibold text-on-primary disabled:opacity-60">
+                    {profilBusy ? "Menyimpan..." : "Simpan Profil"}
+                  </button>
+                </div>
+              </div>
+            </form>
+            <div className="border border-outline-variant/70 bg-surface-lowest p-4 shadow-sm">
+              <p className="mb-2 text-[13px] font-semibold text-on-surface">Portofolio Pekerjaan Selesai</p>
+              {completed.length === 0 ? (
+                <p className="border border-dashed border-primary-strong/50 bg-surface-low p-4 text-body-sm text-on-surface-variant">
+                  Belum ada pekerjaan selesai. Portofolio akan muncul otomatis dari riwayat pekerjaan Anda.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {completed.slice(0, 6).map((order) => (
+                    <div key={order.id} className="border border-primary-strong/30 bg-surface-low p-3 text-body-sm">
+                      <p className="font-semibold text-primary-strong">{order.categoryLabel}</p>
+                      <p className="text-label-sm text-on-surface-variant">{order.id.slice(0, 8)} • {formatOrderDate(order.updatedAt || order.createdAt)}</p>
+                      <p className="text-label-sm text-primary">{"★".repeat(order.review?.rating ?? 0)}{"☆".repeat(5 - (order.review?.rating ?? 0))}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <p className="mt-2 text-label-sm text-on-surface-variant">Dokumentasi foto pekerjaan dapat ditambahkan untuk melengkapi portofolio.</p>
           </div>
         </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const content = {
     dashboard: renderDashboard,
@@ -1553,6 +1877,12 @@ export default function DashboardTukang({
     aktif: renderAktif,
     detail: renderDetail,
     riwayat: renderRiwayat,
+    membership: () => (
+      <MembershipPanel user={user} onNavigate={onNavigate} onChanged={() => setFinanceVersion((v) => v + 1)} />
+    ),
+    deposit: () => (
+      <DepositPanel user={user} onNavigate={onNavigate} onChanged={() => setFinanceVersion((v) => v + 1)} />
+    ),
     profil: renderProfil,
   }[view];
 

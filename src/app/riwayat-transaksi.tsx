@@ -13,6 +13,10 @@ interface Transaction {
   pekerjaan: string;
   kategori: string;
   harga: string;
+  hargaJasa: string;
+  biayaLayanan: string;
+  totalTagihan: string;
+  statusBayar: string;
   status: "selesai" | "dibatalkan";
 }
 
@@ -38,6 +42,8 @@ export default function RiwayatTransaksi({
 }) {
   const [filter, setFilter] = useState<"semua" | "selesai" | "dibatalkan">("semua");
   const [search, setSearch] = useState("");
+  const [pageIndex, setPageIndex] = useState(0);
+  const pageSize = 10;
   const { orders } = useOrders();
   const transactions: Transaction[] = orders
     .filter(
@@ -52,17 +58,54 @@ export default function RiwayatTransaksi({
       pekerjaan: order.description,
       kategori: order.categoryLabel,
       harga: formatRupiah(order.totalCost),
+      hargaJasa: order.bill ? formatRupiah(order.bill.serviceAmount) : "-",
+      biayaLayanan: order.bill ? formatRupiah(order.bill.platformFee) : "-",
+      totalTagihan: order.bill ? formatRupiah(order.bill.totalAmount) : formatRupiah(order.totalCost),
+      statusBayar: order.bill
+        ? order.bill.paymentStatus === "PAID"
+          ? "LUNAS"
+          : order.bill.paymentStatus === "CASH_CONFIRMED"
+            ? "DIKONFIRMASI"
+            : "BELUM DIBAYAR"
+        : order.status === "SELESAI"
+          ? "TANPA TAGIHAN"
+          : "-",
       status: order.status === "SELESAI" ? "selesai" : "dibatalkan",
     }));
   const completedCount = transactions.filter((transaction) => transaction.status === "selesai").length;
   const cancelledCount = transactions.filter((transaction) => transaction.status === "dibatalkan").length;
   const totalAmount = orders
-    .filter(
-      (order) =>
-        order.customerId === user.id &&
-        order.status === "SELESAI",
-    )
-    .reduce((sum, order) => sum + order.totalCost, 0);
+    .filter((order) => order.customerId === user.id && order.status === "SELESAI")
+    .reduce((sum, order) => sum + (order.bill?.totalAmount ?? order.totalCost), 0);
+
+  const downloadCsv = () => {
+    const escape = (value: string) => `"${value.replace(/"/g, '""')}"`;
+    const lines = [
+      ["Nomor", "ID Pesanan", "Tanggal", "Kategori", "Pekerjaan", "Harga Jasa", "Biaya Layanan", "Total Tagihan", "Status Bayar", "Status Pesanan"],
+      ...filtered.map((t) => [
+        String(t.id),
+        t.kode,
+        t.tanggal,
+        t.kategori,
+        t.pekerjaan,
+        t.hargaJasa,
+        t.biayaLayanan,
+        t.totalTagihan,
+        t.statusBayar,
+        t.status === "selesai" ? "SELESAI" : "DIBATALKAN",
+      ]),
+    ];
+    const content = "\uFEFF" + lines.map((line) => line.map(escape).join(",")).join("\r\n");
+    const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `riwayat-transaksi-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  };
 
   const filtered = transactions.filter((transaction) => {
     const matchStatus = filter === "semua" || transaction.status === filter;
@@ -74,6 +117,9 @@ export default function RiwayatTransaksi({
       transaction.kategori.toLowerCase().includes(query);
     return matchStatus && matchQuery;
   });
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(pageIndex, pageCount - 1);
+  const paged = filtered.slice(safePage * pageSize, safePage * pageSize + pageSize);
 
   return (
     <DashboardShell
@@ -123,6 +169,7 @@ export default function RiwayatTransaksi({
             </select>
             <button
               type="button"
+              onClick={downloadCsv}
               className="flex items-center gap-1 border border-outline-variant/70 bg-primary px-4 py-1 text-label-md text-on-primary shadow-sm active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
             >
               <span className="material-symbols-outlined text-[18px]">download</span>
@@ -184,7 +231,7 @@ export default function RiwayatTransaksi({
                 GRID: KISI TUNGGAL
               </span>
             </div>
-            <span className="text-label-sm text-outline">Sinkronisasi: Realtime</span>
+            <span className="text-label-sm text-outline">Sumber: Supabase</span>
           </div>
 
           <div className="w-full overflow-x-auto">
@@ -200,16 +247,19 @@ export default function RiwayatTransaksi({
                   <th className="min-w-[280px] border-r border-outline-variant/50 px-4 py-4 text-[13px] font-semibold text-on-surface">
                     Pekerjaan
                   </th>
-                  <th className="w-44 border-r border-outline-variant/50 px-4 py-4 text-right text-[13px] font-semibold text-on-surface">
-                    Harga Akhir
+                  <th className="w-52 border-r border-outline-variant/50 px-4 py-4 text-right text-[13px] font-semibold text-on-surface">
+                    Rincian Tagihan
                   </th>
-                  <th className="w-36 px-4 py-4 text-center text-[13px] font-semibold text-on-surface">
+                  <th className="w-40 border-r border-outline-variant/50 px-4 py-4 text-center text-[13px] font-semibold text-on-surface">
+                    Status Bayar
+                  </th>
+                  <th className="w-32 px-4 py-4 text-center text-[13px] font-semibold text-on-surface">
                     Status
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-outline-variant/50">
-                {filtered.map((transaction) => (
+                {paged.map((transaction) => (
                   <tr key={transaction.kode} className="transition-colors hover:bg-surface-low">
                     <td className="border-r border-outline-variant/50 px-4 py-4 text-center font-bold text-body-md">
                       {transaction.id}
@@ -227,8 +277,23 @@ export default function RiwayatTransaksi({
                         </span>
                       </div>
                     </td>
-                    <td className="border-r border-outline-variant/50 px-4 py-4 text-right font-mono text-body-md font-bold text-primary-strong">
-                      {transaction.harga}
+                    <td className="border-r border-outline-variant/50 px-4 py-4 text-right text-body-sm text-primary-strong">
+                      <p>Jasa: <span className="font-semibold">{transaction.hargaJasa}</span></p>
+                      <p>Layanan: <span className="font-semibold">{transaction.biayaLayanan}</span></p>
+                      <p className="font-bold">Total: {transaction.totalTagihan}</p>
+                    </td>
+                    <td className="border-r border-outline-variant/50 px-4 py-4 text-center">
+                      <span className={`inline-block border px-2 py-0.5 text-label-sm font-bold uppercase ${
+                        transaction.statusBayar === "LUNAS"
+                          ? "border-primary/30 bg-hijau-muda text-primary"
+                          : transaction.statusBayar === "DIKONFIRMASI"
+                            ? "border-accent/50 bg-kuning-lembut text-warning"
+                            : transaction.statusBayar === "-"
+                              ? "border-outline-variant bg-surface-low text-on-surface-variant"
+                              : "border-red-200 bg-red-50 text-error"
+                      }`}>
+                        {transaction.statusBayar}
+                      </span>
                     </td>
                     <td className="px-4 py-4 text-center">
                       <span
@@ -260,35 +325,23 @@ export default function RiwayatTransaksi({
                 Menampilkan {filtered.length} dari {transactions.length} transaksi
               </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled
-                className="flex h-8 w-8 cursor-not-allowed items-center justify-center border-2 border-outline-variant bg-surface-lowest text-outline"
+                disabled={safePage === 0}
+                onClick={() => setPageIndex(Math.max(0, safePage - 1))}
+                className="flex h-8 w-8 items-center justify-center border border-outline-variant/70 bg-surface-lowest text-primary-strong hover:bg-surface-low disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <span className="material-symbols-outlined text-[18px]">chevron_left</span>
               </button>
+              <span className="border border-outline-variant/70 bg-surface-lowest px-3 py-1 text-label-md font-bold text-primary-strong">
+                Halaman {safePage + 1} / {pageCount}
+              </span>
               <button
                 type="button"
-                className="flex h-8 w-8 items-center justify-center border border-outline-variant/70 bg-primary font-label-md font-bold text-on-primary shadow-sm"
-              >
-                1
-              </button>
-              <button
-                type="button"
-                className="flex h-8 w-8 items-center justify-center border border-outline-variant/70 bg-surface-lowest font-label-md text-primary-strong hover:bg-surface-low"
-              >
-                2
-              </button>
-              <button
-                type="button"
-                className="flex h-8 w-8 items-center justify-center border border-outline-variant/70 bg-surface-lowest font-label-md text-primary-strong hover:bg-surface-low"
-              >
-                3
-              </button>
-              <button
-                type="button"
-                className="ml-1 flex h-8 items-center gap-0.5 border border-outline-variant/70 bg-surface-lowest px-2 font-label-md text-primary-strong shadow-sm hover:bg-surface-low active:translate-x-[1px] active:translate-y-[1px] active:shadow-none"
+                disabled={safePage >= pageCount - 1}
+                onClick={() => setPageIndex(Math.min(pageCount - 1, safePage + 1))}
+                className="flex h-8 items-center gap-0.5 border border-outline-variant/70 bg-surface-lowest px-2 font-label-md text-primary-strong shadow-sm hover:bg-surface-low active:translate-x-[1px] active:translate-y-[1px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <span>Next</span>
                 <span className="material-symbols-outlined text-[16px]">chevron_right</span>

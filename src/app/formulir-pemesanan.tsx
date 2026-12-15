@@ -133,11 +133,6 @@ export default function FormulirPemesanan({
         description: form.kerusakan,
         address: form.alamat,
         schedule: form.targetTanggal,
-        costBreakdown: [
-          { label: "Jasa survei & penanganan awal", amount: 50000 },
-          { label: "Estimasi perbaikan", amount: 175000 },
-        ],
-        totalCost: 225000,
       });
       if (!result.ok) {
         setError(result.reason);
@@ -312,7 +307,7 @@ export default function FormulirPemesanan({
 
               <div className="mt-5 grid gap-4 sm:grid-cols-2">
                 <label className="block">
-                  <span className="mb-1.5 block text-[13px] font-medium text-on-surface">Jadwal Kunjungan <span className="font-normal text-on-surface-variant">(opsional)</span></span>
+                  <span className="mb-1.5 block text-[13px] font-medium text-on-surface">Jadwal Kunjungan <span className="font-normal text-on-surface-variant"></span></span>
                   <input
                     id="target-date"
                     type="date"
@@ -367,8 +362,8 @@ export default function FormulirPemesanan({
                 <div className="flex justify-between gap-3"><dt className="text-on-surface-variant">Foto</dt><dd className="text-right font-medium text-on-surface">{photoName ? "1 lampiran" : "Tidak ada"}</dd></div>
               </dl>
               <div className="mt-4 rounded-xl bg-hijau-muda/60 p-3 text-[12px] text-primary-strong">
-                <p className="font-semibold">Biaya survei awal: Rp 0</p>
-                <p className="mt-0.5 text-on-surface-variant">Estimasi biaya akhir dikonfirmasi setelah pengecekan di lokasi.</p>
+                <p className="font-semibold">Harga jasa final disepakati langsung dengan Tukang</p>
+                <p className="mt-0.5 text-on-surface-variant">Tukang mencatat harga final setelah pekerjaan selesai. Pembayaran dilakukan melalui transfer ke rekening platform sebesar harga jasa ditambah biaya layanan aplikasi, lalu diverifikasi admin.</p>
               </div>
             </div>
             <div className="rounded-2xl border border-kuning-utama/30 bg-kuning-lembut/40 p-4">

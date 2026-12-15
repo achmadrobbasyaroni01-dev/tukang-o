@@ -4,7 +4,9 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { ServiceOrder } from "./order-store";
 import { createClient } from "@/lib/supabase/client";
 
-export const COMMISSION_RATE = 0.1;
+// Biaya layanan platform bersifat tetap per transaksi selesai (sesuai proposal),
+// bukan persentase dari nilai jasa tukang.
+export const PLATFORM_FEE_PER_ORDER = 2000;
 
 export type WithdrawalStatus = "MENUNGGU" | "DISETUJUI" | "DITOLAK";
 
@@ -17,6 +19,9 @@ export type Withdrawal = {
   createdAt: string;
   updatedAt: string;
   idempotencyKey?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  rejectionReason?: string;
 };
 
 export type WalletEarning = {
@@ -35,11 +40,16 @@ export type WalletSummary = {
   earningsByOrder: WalletEarning[];
 };
 
-export type RequestWithdrawalInput = {
+export type WalletBalance = {
   tukangId: string;
+  depositBalance: number;
+  earningsBalance: number;
+  updatedAt: string;
+};
+
+export type RequestWithdrawalInput = {
   amount: number;
   account: string;
-  earnings: number;
   idempotencyKey?: string;
 };
 
@@ -54,13 +64,29 @@ type WithdrawalRow = {
   account: string;
   status: string;
   idempotency_key?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
   created_at: string;
+  updated_at: string;
+};
+
+type WalletBalanceRow = {
+  id: string;
+  tukang_id: string;
+  balance: number;
+  earnings_balance: number;
   updated_at: string;
 };
 
 const EMPTY_WITHDRAWALS: Withdrawal[] = [];
 let cachedWithdrawals: Withdrawal[] = EMPTY_WITHDRAWALS;
-let loadPromise: Promise<void> | null = null;
+let withdrawalsLoadPromise: Promise<void> | null = null;
+
+const EMPTY_WALLET_BALANCES: WalletBalance[] = [];
+let cachedWalletBalances: WalletBalance[] = EMPTY_WALLET_BALANCES;
+let walletBalancesLoadPromise: Promise<void> | null = null;
+
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -91,6 +117,9 @@ function mapRowToWithdrawal(row: WithdrawalRow): Withdrawal | null {
     idempotencyKey: typeof row.idempotency_key === "string" && row.idempotency_key
       ? row.idempotency_key
       : undefined,
+    reviewedBy: typeof row.reviewed_by === "string" ? row.reviewed_by : undefined,
+    reviewedAt: typeof row.reviewed_at === "string" ? row.reviewed_at : undefined,
+    rejectionReason: typeof row.rejection_reason === "string" ? row.rejection_reason : undefined,
   };
 }
 
@@ -114,6 +143,27 @@ async function fetchWithdrawals(): Promise<Withdrawal[]> {
   return result;
 }
 
+async function fetchWalletBalances(): Promise<WalletBalance[]> {
+  const supabase = createClient();
+  const { data, error } = await supabase
+    .from("tukang_wallets")
+    .select("id, tukang_id, balance, earnings_balance, updated_at")
+    .order("updated_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as WalletBalanceRow[];
+  return rows
+    .filter((row) => row && typeof row.id === "string" && typeof row.tukang_id === "string")
+    .map((row) => ({
+      tukangId: row.tukang_id,
+      depositBalance: typeof row.balance === "number" && Number.isFinite(row.balance) ? row.balance : 0,
+      earningsBalance:
+        typeof row.earnings_balance === "number" && Number.isFinite(row.earnings_balance)
+          ? row.earnings_balance
+          : 0,
+      updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    }));
+}
+
 async function loadWithdrawals(): Promise<void> {
   try {
     cachedWithdrawals = await fetchWithdrawals();
@@ -123,26 +173,49 @@ async function loadWithdrawals(): Promise<void> {
   }
 }
 
-function ensureLoaded(): Promise<void> {
-  if (!loadPromise) {
-    loadPromise = loadWithdrawals().finally(() => {
-      loadPromise = null;
-    });
+async function loadWalletBalances(): Promise<void> {
+  try {
+    cachedWalletBalances = await fetchWalletBalances();
+    notify();
+  } catch {
+    // Pertahankan cache terakhir jika jaringan gagal.
   }
-  return loadPromise;
 }
 
-function getSnapshot(): Withdrawal[] {
+function ensureWithdrawalsLoaded(): Promise<void> {
+  if (!withdrawalsLoadPromise) {
+    withdrawalsLoadPromise = loadWithdrawals().finally(() => {
+      withdrawalsLoadPromise = null;
+    });
+  }
+  return withdrawalsLoadPromise;
+}
+
+function ensureWalletBalancesLoaded(): Promise<void> {
+  if (!walletBalancesLoadPromise) {
+    walletBalancesLoadPromise = loadWalletBalances().finally(() => {
+      walletBalancesLoadPromise = null;
+    });
+  }
+  return walletBalancesLoadPromise;
+}
+
+function getWithdrawalsSnapshot(): Withdrawal[] {
   return cachedWithdrawals;
 }
 
-function getServerSnapshot(): Withdrawal[] {
-  return EMPTY_WITHDRAWALS;
+function getWalletBalancesSnapshot(): WalletBalance[] {
+  return cachedWalletBalances;
+}
+
+function getServerSnapshot<T>(empty: T): () => T {
+  return () => empty;
 }
 
 function subscribeToWallet(onStoreChange: () => void): () => void {
   listeners.add(onStoreChange);
-  void ensureLoaded();
+  void ensureWithdrawalsLoaded();
+  void ensureWalletBalancesLoaded();
   return () => {
     listeners.delete(onStoreChange);
   };
@@ -150,49 +223,88 @@ function subscribeToWallet(onStoreChange: () => void): () => void {
 
 export function refreshWithdrawals() {
   void loadWithdrawals();
+  void loadWalletBalances();
+}
+
+export function refreshWallets() {
+  void loadWalletBalances();
 }
 
 export function useWithdrawals(): Withdrawal[] {
-  return useSyncExternalStore(subscribeToWallet, getSnapshot, getServerSnapshot);
+  return useSyncExternalStore(
+    subscribeToWallet,
+    getWithdrawalsSnapshot,
+    getServerSnapshot(EMPTY_WITHDRAWALS),
+  );
+}
+
+export function useWalletBalances(): WalletBalance[] {
+  return useSyncExternalStore(
+    subscribeToWallet,
+    getWalletBalancesSnapshot,
+    getServerSnapshot(EMPTY_WALLET_BALANCES),
+  );
 }
 
 export function calculateWallet(
   orders: ServiceOrder[],
   tukangId: string,
   withdrawals: Withdrawal[],
+  walletBalance?: WalletBalance,
 ): WalletSummary {
+  // Hanya pesanan transfer yang sudah selesai yang menghasilkan saldo
+  // pendapatan di ledger server. Pesanan tunai historis tidak dihitung ulang.
   const earningsByOrder = orders
-    .filter((order) => order.tukangId === tukangId && order.status === "SELESAI")
+    .filter(
+      (order) =>
+        order.tukangId === tukangId &&
+        order.status === "SELESAI" &&
+        order.bill?.paymentMethod === "TRANSFER",
+    )
     .map((order) => {
-      const gross = Math.max(0, Math.round(order.totalCost));
-      const commission = Math.round(gross * COMMISSION_RATE);
+      const gross = order.bill
+        ? Math.max(0, Math.round(order.bill.totalAmount - order.bill.platformFee))
+        : Math.max(0, Math.round(order.totalCost));
+      const commission = order.bill ? Math.max(0, Math.round(order.bill.platformFee)) : PLATFORM_FEE_PER_ORDER;
       return {
         orderId: order.id,
         gross,
         commission,
-        net: Math.max(0, gross - commission),
+        net: Math.max(0, gross),
         createdAt: order.updatedAt || order.createdAt,
       };
     });
 
-  const earnings = earningsByOrder.reduce((total, item) => total + item.net, 0);
   const scoped = withdrawals.filter((item) => item.tukangId === tukangId);
+  // Penarikan lama (sebelum ledger earnings) bisa berstatus DISETUJUI tanpa
+  // reviewed_by dan tanpa mutasi WITHDRAWAL. Jangan menghitungnya sebagai
+  // pengurang saldo baru; hanya penarikan yang diproses RPC baru yang masuk.
   const withdrawn = scoped
-    .filter((item) => item.status === "DISETUJUI")
+    .filter((item) => item.status === "DISETUJUI" && Boolean(item.reviewedBy))
     .reduce((total, item) => total + item.amount, 0);
   const held = scoped
     .filter((item) => item.status === "MENUNGGU")
     .reduce((total, item) => total + item.amount, 0);
-  const available = Math.max(0, earnings - withdrawn - held);
+
+  // earnings_balance adalah saldo setelah penarikan DISETUJUI. Penarikan
+  // MENUNGGU belum mengurangi saldo, jadi dihitung sebagai dana tertahan.
+  const currentEarnings = Math.max(0, walletBalance?.earningsBalance ?? 0);
+  const earnings = currentEarnings + withdrawn;
+  const available = Math.max(0, currentEarnings - held);
 
   return { earnings, withdrawn, held, available, earningsByOrder };
 }
 
 export function useWallet(orders: ServiceOrder[], tukangId: string): WalletSummary {
   const withdrawals = useWithdrawals();
+  const walletBalances = useWalletBalances();
+  const walletBalance = useMemo(
+    () => walletBalances.find((item) => item.tukangId === tukangId),
+    [walletBalances, tukangId],
+  );
   return useMemo(
-    () => calculateWallet(orders, tukangId, withdrawals),
-    [orders, tukangId, withdrawals],
+    () => calculateWallet(orders, tukangId, withdrawals, walletBalance),
+    [orders, tukangId, withdrawals, walletBalance],
   );
 }
 
@@ -201,11 +313,6 @@ function randomUuid(): string {
     return crypto.randomUUID();
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
-function createWithdrawalId(): string {
-  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "");
-  return `WD-${stamp}-${randomUuid().slice(0, 6).toUpperCase()}`;
 }
 
 export async function requestWithdrawal(input: RequestWithdrawalInput): Promise<WithdrawalResult> {
@@ -217,85 +324,79 @@ export async function requestWithdrawal(input: RequestWithdrawalInput): Promise<
   if (!account) return { ok: false, reason: "Rekening tujuan wajib diisi." };
 
   const supabase = createClient();
+  const { data, error } = await supabase.rpc("tukang_request_withdrawal", {
+    p_amount: input.amount,
+    p_account: account,
+    p_idempotency_key: idempotencyKey,
+  });
+  if (error) return { ok: false, reason: error.message };
 
-  const existingRes = await supabase
-    .from("withdrawals")
-    .select("*")
-    .eq("idempotency_key", idempotencyKey)
-    .maybeSingle();
-  if (existingRes.data) {
-    const existing = mapRowToWithdrawal(existingRes.data as WithdrawalRow);
-    if (existing) return { ok: true, withdrawal: existing };
+  const payload =
+    data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
+  const withdrawalId =
+    typeof payload.withdrawal_id === "string"
+      ? payload.withdrawal_id
+      : typeof payload.id === "string"
+        ? payload.id
+        : "";
+
+  await Promise.all([loadWithdrawals(), loadWalletBalances()]);
+  const found = withdrawalId ? cachedWithdrawals.find((item) => item.id === withdrawalId) : undefined;
+  if (found) return { ok: true, withdrawal: found };
+
+  if (!withdrawalId) {
+    return { ok: false, reason: "Gagal memproses data penarikan." };
   }
 
-  const scoped = cachedWithdrawals.filter((item) => item.tukangId === input.tukangId);
-  if (scoped.some((item) => item.status === "MENUNGGU")) {
-    return { ok: false, reason: "Masih ada penarikan MENUNGGU. Tunggu proses sebelumnya selesai." };
-  }
-
-  const withdrawn = scoped
-    .filter((item) => item.status === "DISETUJUI")
-    .reduce((total, item) => total + item.amount, 0);
-  const available = Math.max(0, Math.round(input.earnings) - withdrawn);
-  if (input.amount > available) {
-    return { ok: false, reason: `Nominal melebihi saldo tersedia (${available}).` };
-  }
-
-  const now = new Date().toISOString();
-  const row: WithdrawalRow = {
-    id: createWithdrawalId(),
-    tukang_id: input.tukangId,
-    amount: input.amount,
-    account,
-    status: "MENUNGGU",
-    idempotency_key: idempotencyKey,
-    created_at: now,
-    updated_at: now,
+  return {
+    ok: true,
+    withdrawal: {
+      id: withdrawalId,
+      tukangId: typeof payload.tukang_id === "string" ? payload.tukang_id : "",
+      amount: typeof payload.amount === "number" ? payload.amount : input.amount,
+      account: typeof payload.account === "string" ? payload.account : account,
+      status: "MENUNGGU",
+      createdAt: typeof payload.created_at === "string" ? payload.created_at : new Date().toISOString(),
+      updatedAt: typeof payload.created_at === "string" ? payload.created_at : new Date().toISOString(),
+    },
   };
-
-  const { data, error } = await supabase
-    .from("withdrawals")
-    .insert(row)
-    .select("*")
-    .single();
-  if (error || !data) {
-    return { ok: false, reason: error?.message || "Gagal menyimpan penarikan." };
-  }
-
-  const withdrawal = mapRowToWithdrawal(data as WithdrawalRow);
-  if (!withdrawal) return { ok: false, reason: "Gagal memproses data penarikan." };
-
-  await loadWithdrawals();
-  return { ok: true, withdrawal };
 }
 
 export async function updateWithdrawalStatus(
   id: string,
   status: Extract<WithdrawalStatus, "DISETUJUI" | "DITOLAK">,
+  reason?: string,
 ): Promise<WithdrawalResult> {
-  const supabase = createClient();
-  const now = new Date().toISOString();
-
-  const { data, error } = await supabase
-    .from("withdrawals")
-    .update({ status, updated_at: now })
-    .eq("id", id)
-    .eq("status", "MENUNGGU")
-    .select("*")
-    .maybeSingle();
-  if (error) return { ok: false, reason: error.message };
-  if (!data) {
-    const current = cachedWithdrawals.find((item) => item.id === id);
-    if (!current) return { ok: false, reason: "Transaksi penarikan tidak ditemukan." };
-    if (current.status !== "MENUNGGU") {
-      return { ok: false, reason: "Status penarikan sudah diproses." };
-    }
-    return { ok: false, reason: "Gagal menyimpan status penarikan. Pastikan Anda login sebagai admin." };
+  const trimmedReason = reason?.trim() || "";
+  if (status === "DITOLAK" && !trimmedReason) {
+    return { ok: false, reason: "Alasan penolakan wajib diisi." };
   }
 
-  const withdrawal = mapRowToWithdrawal(data as WithdrawalRow);
-  if (!withdrawal) return { ok: false, reason: "Gagal memproses data penarikan." };
+  const supabase = createClient();
+  const { data, error } = await supabase.rpc("admin_review_withdrawal", {
+    p_withdrawal_id: id,
+    p_approve: status === "DISETUJUI",
+    p_reason: trimmedReason || null,
+  });
+  if (error) return { ok: false, reason: error.message };
 
-  await loadWithdrawals();
-  return { ok: true, withdrawal };
+  await Promise.all([loadWithdrawals(), loadWalletBalances()]);
+  const found = cachedWithdrawals.find((item) => item.id === id);
+  if (found) return { ok: true, withdrawal: found };
+
+  const payload =
+    data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
+  return {
+    ok: true,
+    withdrawal: {
+      id,
+      tukangId: "",
+      amount: 0,
+      account: "",
+      status,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      rejectionReason: typeof payload.reason === "string" ? payload.reason : trimmedReason || undefined,
+    },
+  };
 }

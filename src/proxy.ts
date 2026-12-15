@@ -38,13 +38,23 @@ export async function proxy(request: NextRequest) {
   // localStorage tidak dipercaya sebagai sumber otorisasi.
   const { data: profile } = await supabase
     .from("profiles")
-    .select("role, approval_status")
+    .select("role, approval_status, is_active")
     .eq("id", user.id)
     .single();
 
   if (profile) {
     const role = String(profile.role ?? "").toUpperCase();
     const approvalStatus = profile.approval_status ?? "approved";
+
+    // Akun dinonaktifkan: hanya boleh melihat halaman status di "/".
+    if (profile.is_active === false) {
+      const url = request.nextUrl.clone();
+      if (url.pathname !== "/" && url.pathname !== "/auth") {
+        url.pathname = "/";
+        return NextResponse.redirect(url);
+      }
+      return supabaseResponse;
+    }
 
     // TUKANG pending atau rejected hanya boleh akses halaman informasi masing-masing.
     // Aplikasi ini memakai state routing client-side pada "/" (halaman /tukang-pending

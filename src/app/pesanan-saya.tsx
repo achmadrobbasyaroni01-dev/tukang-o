@@ -5,15 +5,20 @@ import type { AppRoute } from "./navigation";
 import { DashboardShell, type NavSection } from "./components/shell";
 import {
   ORDER_STATUS_LABEL,
+  approveOrderPrice,
   canCancelOrder,
   cancelOrder,
+  clarifyPaymentReport,
+  fetchPaymentReports,
   formatOrderDate,
   formatOrderSchedule,
-  confirmHandover,
   formatRupiah,
   getOrderNotaPhotoUrl,
+  rejectOrderPrice,
+  reportTransferPayment,
   submitOrderReview,
   useOrders,
+  type PaymentReport,
   type OrderStatus,
 } from "./order-store";
 import type { AuthSession } from "./auth";
@@ -30,6 +35,10 @@ const SECTIONS: NavSection[] = [
     ],
   },
 ];
+
+const PLATFORM_BANK_ACCOUNT_RAW = process.env.NEXT_PUBLIC_PLATFORM_BANK_ACCOUNT?.trim() ?? "";
+const PLATFORM_BANK_ACCOUNT = PLATFORM_BANK_ACCOUNT_RAW || "Rekening platform belum diatur oleh admin.";
+const PLATFORM_BANK_CONFIGURED = PLATFORM_BANK_ACCOUNT_RAW.length > 0;
 
 const STATUS_CLASS: Record<OrderStatus, string> = {
   MENUNGGU_TUKANG: "bg-kuning-lembut text-warning",
@@ -99,6 +108,35 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
   const [confirmingHandover, setConfirmingHandover] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [priceBusy, setPriceBusy] = useState(false);
+  const [reports, setReports] = useState<PaymentReport[]>([]);
+  const [reportVersion, setReportVersion] = useState(0);
+  const [clarificationNote, setClarificationNote] = useState("");
+  const [transferForm, setTransferForm] = useState({ reference: "", proof: "", note: "" });
+
+  useEffect(() => {
+    let active = true;
+    fetchPaymentReports()
+      .then((items) => {
+        if (active) setReports(items);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [reportVersion, selectedId]);
+
+  useEffect(() => {
+    const refreshReports = () => setReportVersion((value) => value + 1);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") refreshReports();
+    }, 30000);
+    window.addEventListener("focus", refreshReports);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", refreshReports);
+    };
+  }, []);
 
   const customerId = user.id;
   const myOrders = orders
@@ -107,6 +145,9 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
   const selected = selectedId
     ? myOrders.find((order) => order.id === selectedId) ?? null
     : null;
+  const selectedReport = selected
+    ? reports.find((item) => item.orderId === selected.id)
+    : undefined;
 
   const openDetail = (id: string) => {
     setSelectedId(id);
@@ -182,28 +223,88 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
     }
   };
 
-  const terimaSerahTerima = async () => {
+  const handleApprovePrice = async () => {
+    if (!selected || priceBusy) return;
+    if (!window.confirm(`Setujui harga jasa ${formatRupiah(selected.proposedServiceAmount ?? 0)} untuk pesanan ${selected.id}?`)) return;
+    setPriceBusy(true);
+    setError("");
+    setSuccess("");
+    const result = await approveOrderPrice(selected.id);
+    setPriceBusy(false);
+    if (!result.ok) {
+      setError(result.reason);
+      return;
+    }
+    setSuccess("Harga jasa disetujui. Tukang dapat melanjutkan pekerjaan.");
+  };
+
+  const handleRejectPrice = async () => {
+    if (!selected || priceBusy) return;
+    const reason = window.prompt("Alasan penolakan harga (opsional):");
+    if (reason === null) return;
+    setPriceBusy(true);
+    setError("");
+    setSuccess("");
+    const result = await rejectOrderPrice(selected.id, reason);
+    setPriceBusy(false);
+    if (!result.ok) {
+      setError(result.reason);
+      return;
+    }
+    setSuccess("Pengajuan harga ditolak. Tukang dapat mengajukan ulang nominal.");
+  };
+
+  const kirimKlarifikasi = async (report: PaymentReport) => {
+    if (confirmingHandover || !clarificationNote.trim()) return;
+    setError("");
+    setSuccess("");
+    setConfirmingHandover(true);
+    try {
+      const result = await clarifyPaymentReport(report.id, clarificationNote);
+      if (!result.ok) {
+        setError(result.reason);
+        return;
+      }
+      setClarificationNote("");
+      setReportVersion((value) => value + 1);
+      setSuccess("Klarifikasi terkirim. Admin akan meninjau kembali laporan Anda.");
+    } catch {
+      setError("Gagal mengirim klarifikasi. Silakan coba lagi.");
+    } finally {
+      setConfirmingHandover(false);
+    }
+  };
+
+  const laporkanTransfer = async () => {
     if (!selected || confirmingHandover) return;
-    if (selected.status !== "MENUNGGU_SERAH_TERIMA" || selected.handover?.confirmedAt) return;
-    if (!window.confirm(`Konfirmasi serah terima untuk pesanan ${selected.id}? Pekerjaan akan berstatus SELESAI.`)) {
+    if (selected.status !== "MENUNGGU_SERAH_TERIMA") return;
+    if (!PLATFORM_BANK_CONFIGURED) {
+      setError("Rekening platform belum diatur oleh admin. Jangan melakukan transfer sebelum rekening tujuan resmi diinformasikan admin.");
+      return;
+    }
+    if (!transferForm.reference.trim() && !transferForm.proof.trim()) {
+      setError("Isi referensi atau bukti transfer terlebih dahulu.");
       return;
     }
     setError("");
     setSuccess("");
     setConfirmingHandover(true);
     try {
-      const result = await confirmHandover(selected.id, { id: customerId, name: user.name });
+      const result = await reportTransferPayment(
+        selected.id,
+        transferForm.reference,
+        transferForm.proof,
+        transferForm.note,
+      );
       if (!result.ok) {
         setError(result.reason);
         return;
       }
-      setSuccess(
-        result.alreadyConfirmed
-          ? "Serah terima sudah dikonfirmasi sebelumnya."
-          : "Serah terima dikonfirmasi. Pesanan berstatus SELESAI.",
-      );
+      setTransferForm({ reference: "", proof: "", note: "" });
+      setReportVersion((value) => value + 1);
+      setSuccess("Laporan transfer terkirim. Admin akan memverifikasi; pesanan selesai setelah pembayaran disetujui.");
     } catch {
-      setError("Gagal mengonfirmasi serah terima. Silakan coba lagi.");
+      setError("Gagal mengirim laporan transfer. Silakan coba lagi.");
     } finally {
       setConfirmingHandover(false);
     }
@@ -288,23 +389,92 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
                 <span className="material-symbols-outlined text-[20px] text-primary-strong">engineering</span>
               </div>
               <InfoRow label="Tukang" value={selected.tukangName ?? "Belum ditugaskan"} />
-              <InfoRow label="Total Biaya" value={formatRupiah(selected.totalCost)} />
               <InfoRow label="Pembaruan Terakhir" value={formatOrderDate(selected.updatedAt)} />
-              <div className="mt-3">
-                <p className="mb-1 text-label-sm uppercase tracking-wider text-outline">Rincian Biaya</p>
-                {selected.costBreakdown.length ? (
-                  <ul className="space-y-1 text-body-sm text-primary-strong">
-                    {selected.costBreakdown.map((item, index) => (
-                      <li key={`${item.label}-${index}`} className="flex justify-between gap-3 border-b border-dashed border-primary-strong pb-1">
-                        <span>{item.label}</span>
-                        <span className="font-bold">{formatRupiah(item.amount)}</span>
-                      </li>
-                    ))}
-                  </ul>
+              <div className="mt-3 rounded-xl border border-outline-variant/60 bg-surface-low p-3 text-body-sm">
+                <p className="text-label-sm font-bold uppercase tracking-wide text-on-surface">Harga Jasa Final</p>
+                {selected.bill ? (
+                  <div className="mt-2 space-y-1 text-primary-strong">
+                    <p>Status: <b>HARGA FINAL</b></p>
+                    <p>Harga jasa final: <b>{formatRupiah(selected.bill.serviceAmount)}</b></p>
+                  </div>
+                ) : selected.priceStatus === "DISEPAKATI" ? (
+                  <div className="mt-2 space-y-1 text-primary-strong">
+                    <p>Status: <b>DISEPAKATI</b>{selected.agreedAt ? ` • ${formatOrderDate(selected.agreedAt)}` : ""}</p>
+                    <p>Harga jasa disepakati: <b>{formatRupiah(selected.agreedServiceAmount ?? 0)}</b></p>
+                    {(selected.agreedBreakdown.length ? selected.agreedBreakdown : selected.costBreakdown).length ? (
+                      <ul className="mt-1 space-y-1">
+                        {(selected.agreedBreakdown.length ? selected.agreedBreakdown : selected.costBreakdown).map((item, index) => (
+                          <li key={`${item.label}-${index}`} className="flex justify-between gap-3 border-b border-dashed border-primary-strong/40 pb-1">
+                            <span>{item.label}</span><span className="font-semibold">{formatRupiah(item.amount)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : selected.priceStatus === "DIAJUKAN" ? (
+                  <div className="mt-2 space-y-2 text-primary-strong">
+                    <p>Status: <b>DIAJUKAN TUKANG</b>{selected.proposedAt ? ` • ${formatOrderDate(selected.proposedAt)}` : ""}</p>
+                    <p>Nominal jasa diajukan: <b>{formatRupiah(selected.proposedServiceAmount ?? 0)}</b></p>
+                    {selected.proposedNote ? <p className="text-on-surface-variant">Catatan tukang: {selected.proposedNote}</p> : null}
+                    {selected.proposedBreakdown.length ? (
+                      <ul className="space-y-1">
+                        {selected.proposedBreakdown.map((item, index) => (
+                          <li key={`${item.label}-${index}`} className="flex justify-between gap-3 border-b border-dashed border-primary-strong/40 pb-1">
+                            <span>{item.label}</span><span className="font-semibold">{formatRupiah(item.amount)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button type="button" disabled={priceBusy} onClick={() => void handleApprovePrice()} className="rounded-lg bg-primary px-3 py-2 text-[12px] font-semibold text-on-primary disabled:opacity-60">Setujui Harga</button>
+                      <button type="button" disabled={priceBusy} onClick={() => void handleRejectPrice()} className="rounded-lg border border-outline-variant bg-surface-lowest px-3 py-2 text-[12px] font-semibold text-on-surface disabled:opacity-60">Tolak Harga</button>
+                    </div>
+                  </div>
+                ) : selected.priceStatus === "DITOLAK" ? (
+                  <div className="mt-2 space-y-1 text-primary-strong">
+                    <p>Status: <b>DITOLAK</b></p>
+                    <p>Nominal terakhir diajukan: <b>{formatRupiah(selected.proposedServiceAmount ?? 0)}</b></p>
+                    {selected.priceRejectedReason ? <p className="text-on-surface-variant">Alasan: {selected.priceRejectedReason}</p> : null}
+                    <p className="text-on-surface-variant">Tunggu tukang mengajukan ulang harga.</p>
+                  </div>
                 ) : (
-                  <p className="text-body-sm text-on-surface-variant">Rincian biaya tidak tersedia.</p>
+                  <div className="mt-2 text-on-surface-variant">
+                    <p><b>Harga jasa final belum dicatat.</b> Tukang akan mengisi nominal setelah pekerjaan selesai; tagihan final muncul di bawah.</p>
+                    {selected.priceHistory.some((h) => h.type === "LEGACY_ESTIMATE") ? (
+                      <p className="mt-2 text-[12px]">Catatan data lama: estimasi awal bukan harga final. Harga final diisi tukang setelah pekerjaan selesai.</p>
+                    ) : null}
+                  </div>
                 )}
               </div>
+              {selected.bill ? (
+                <div className="mt-3 rounded-xl border border-primary/20 bg-hijau-muda/40 p-3 text-body-sm text-primary-strong">
+                  <div className="mb-1 flex items-center justify-between">
+                    <p className="font-bold uppercase tracking-wide">Tagihan Final</p>
+                    <span className="rounded border border-primary/30 bg-surface-lowest px-2 py-0.5 text-label-sm font-semibold">
+                      {selected.bill.paymentStatus === "PAID"
+                        ? selected.bill.paymentMethod === "CASH"
+                          ? "LUNAS (TUNAI HISTORIS)"
+                          : "LUNAS"
+                        : selected.bill.paymentStatus === "CASH_CONFIRMED"
+                          ? "DIKONFIRMASI TUKANG (HISTORIS)"
+                          : "MENUNGGU VERIFIKASI TRANSFER"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-b border-dashed border-primary-strong/40 py-1"><span>Harga jasa final</span><b>{formatRupiah(selected.bill.serviceAmount)}</b></div>
+                  <div className="flex justify-between border-b border-dashed border-primary-strong/40 py-1"><span>Biaya layanan aplikasi</span><b>{formatRupiah(selected.bill.platformFee)}</b></div>
+                  <div className="flex justify-between py-1 font-bold"><span>{selected.bill.paymentMethod === "CASH" && selected.bill.paymentStatus === "PAID" ? "Total tagihan (tunai historis)" : "Total tagihan (transfer)"}</span><b>{formatRupiah(selected.bill.totalAmount)}</b></div>
+                  {selected.bill.paymentStatus !== "PAID" ? (
+                    <p className="text-label-sm text-on-surface-variant">Transfer ke: {PLATFORM_BANK_ACCOUNT}</p>
+                  ) : selected.bill.paymentMethod === "CASH" ? (
+                    <p className="text-label-sm text-on-surface-variant">Pembayaran tunai historis sudah lunas; data lama tidak diubah.</p>
+                  ) : null}
+                  {selected.bill.paidAt ? <p className="text-label-sm text-on-surface-variant">Pembayaran terverifikasi {formatOrderDate(selected.bill.paidAt)}</p> : null}
+                </div>
+              ) : (
+                <p className="mt-2 rounded-lg border border-dashed border-outline-variant bg-surface-low p-2 text-body-sm text-on-surface-variant">
+                  Tagihan final akan muncul setelah tukang menyelesaikan pekerjaan dan mencatat harga jasa final.
+                </p>
+              )}
               <div className="mt-3 border border-dashed border-primary-strong bg-surface-low p-3 text-body-sm text-primary-strong">
                 Riwayat status lengkap tidak tersedia pada struktur data saat ini. Status terkini:{" "}
                 <strong>{ORDER_STATUS_LABEL[selected.status]}</strong>.
@@ -318,13 +488,24 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
               </div>
               <InfoRow
                 label="Status Serah Terima"
-                value={selected.handover?.confirmedAt ? "DIKONFIRMASI" : selected.status === "MENUNGGU_SERAH_TERIMA" ? "MENUNGGU SERAH TERIMA" : "BELUM DIAJUKAN"}
+                value={
+                  selected.handover?.paymentConfirmedAt || selected.handover?.confirmedAt
+                    ? "DIKONFIRMASI"
+                    : selected.status === "MENUNGGU_SERAH_TERIMA"
+                      ? "MENUNGGU SERAH TERIMA"
+                      : "BELUM DIAJUKAN"
+                }
               />
               {selected.handover?.submittedAt ? (
                 <InfoRow label="Diajukan Tukang" value={`${selected.handover.submittedByName} · ${formatOrderDate(selected.handover.submittedAt)}`} />
               ) : null}
-              {selected.handover?.confirmedAt ? (
-                <InfoRow label="Dikonfirmasi Pelanggan" value={`${selected.handover.confirmedByName ?? user.name} · ${formatOrderDate(selected.handover.confirmedAt)}`} />
+              {selected.handover?.paymentConfirmedAt ? (
+                <InfoRow
+                  label="Pembayaran Dikonfirmasi"
+                  value={`${selected.handover.paymentConfirmedByName ?? "-"} · ${formatOrderDate(selected.handover.paymentConfirmedAt)}`}
+                />
+              ) : selected.handover?.confirmedAt ? (
+                <InfoRow label="Dikonfirmasi Pelanggan (data lama)" value={`${selected.handover.confirmedByName ?? user.name} · ${formatOrderDate(selected.handover.confirmedAt)}`} />
               ) : null}
               <div className="mt-3 grid gap-3 md:grid-cols-2">
                 <div>
@@ -358,17 +539,107 @@ export default function PesananSaya({ onNavigate, user }: PesananSayaProps) {
                   )}
                 </div>
               </div>
-              {selected.status === "MENUNGGU_SERAH_TERIMA" && !selected.handover?.confirmedAt ? (
+              {selected.status === "MENUNGGU_SERAH_TERIMA" ? (
                 <div className="mt-4 border-t border-primary-strong/40 pt-3">
-                  <p className="mb-2 text-body-sm text-primary-strong">Periksa kembali pekerjaan dan nota di atas. Pembayaran QRIS belum terintegrasi, konfirmasi ini hanya mengubah status serah terima pesanan.</p>
-                  <button
-                    type="button"
-                    onClick={terimaSerahTerima}
-                    disabled={confirmingHandover}
-                    className="border border-outline-variant/70 bg-primary px-4 py-2 text-label-md font-bold uppercase text-on-primary shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {confirmingHandover ? "Mengonfirmasi..." : "Konfirmasi Serah Terima"}
-                  </button>
+                  <p className="mb-2 text-body-sm text-primary-strong">
+                    Periksa tagihan final di atas. Transfer total tagihan ke rekening platform
+                    (harga jasa + biaya layanan aplikasi), lalu isi referensi atau bukti transfer.
+                    Admin akan memverifikasi pembayaran sebelum pesanan diselesaikan.
+                  </p>
+                  {!selected.bill ? (
+                    <p className="mb-2 border border-dashed border-outline-variant bg-surface-low px-3 py-2 text-body-sm text-on-surface-variant">
+                      Tukang belum membuat tagihan final. Tunggu hingga tukang menyelesaikan pekerjaan.
+                    </p>
+                  ) : selected.bill.paymentStatus === "PAID" ? (
+                    <p className="mb-2 border border-dashed border-primary/30 bg-hijau-muda px-3 py-2 text-body-sm text-primary-strong">
+                      Pembayaran sudah terverifikasi admin. Pesanan selesai.
+                    </p>
+                  ) : (
+                    <>
+                      {PLATFORM_BANK_CONFIGURED ? (
+                        <div className="mb-2 border border-dashed border-accent/50 bg-kuning-lembut px-3 py-2 text-body-sm text-on-surface">
+                          <p>Transfer ke: <b>{PLATFORM_BANK_ACCOUNT}</b></p>
+                          <p>Nominal: <b>{formatRupiah(selected.bill.totalAmount)}</b></p>
+                        </div>
+                      ) : (
+                        <div role="alert" className="mb-2 border border-red-200 bg-red-50 px-3 py-2 text-body-sm text-error">
+                          Rekening platform belum diatur oleh admin. Jangan melakukan transfer sebelum rekening tujuan resmi diinformasikan.
+                        </div>
+                      )}
+                      {selectedReport ? (
+                        <div className="mb-2 border border-dashed border-primary-strong/50 bg-surface-low px-3 py-2 text-body-sm text-primary-strong">
+                          <p>
+                            {selectedReport.status === "PENDING"
+                              ? "Laporan transfer sedang diperiksa admin."
+                              : selectedReport.status === "NEEDS_CLARIFICATION"
+                                ? `Admin meminta klarifikasi${selectedReport.decisionReason ? `: ${selectedReport.decisionReason}` : "."}`
+                                : selectedReport.status === "APPROVED"
+                                  ? "Pembayaran transfer disetujui admin."
+                                  : `Laporan ditolak${selectedReport.decisionReason ? `: ${selectedReport.decisionReason}` : "."}`}
+                          </p>
+                          {selectedReport.paymentReference ? <p className="mt-1 text-on-surface-variant">Referensi: {selectedReport.paymentReference}</p> : null}
+                          {selectedReport.status === "NEEDS_CLARIFICATION" ? (
+                            <div className="mt-2 space-y-2">
+                              <textarea
+                                value={clarificationNote}
+                                onChange={(event) => setClarificationNote(event.target.value)}
+                                rows={2}
+                                placeholder="Tambahkan bukti atau keterangan klarifikasi"
+                                className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void kirimKlarifikasi(selectedReport)}
+                                disabled={confirmingHandover || !clarificationNote.trim()}
+                                className="border border-outline-variant/70 bg-primary px-3 py-1.5 text-label-sm font-bold uppercase text-on-primary disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                {confirmingHandover ? "Mengirim..." : "Kirim Klarifikasi"}
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {!selectedReport || selectedReport.status === "REJECTED" ? (
+                        <div className="space-y-2">
+                          <label className="block text-body-sm">
+                            <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Referensi Transfer</span>
+                            <input
+                              value={transferForm.reference}
+                              onChange={(event) => setTransferForm((prev) => ({ ...prev, reference: event.target.value }))}
+                              placeholder="Masukkan nomor referensi / berita transfer"
+                              className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm"
+                            />
+                          </label>
+                          <label className="block text-body-sm">
+                            <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Bukti Transfer</span>
+                            <input
+                              value={transferForm.proof}
+                              onChange={(event) => setTransferForm((prev) => ({ ...prev, proof: event.target.value }))}
+                              placeholder="Isi nama pengirim, bank, dan waktu transfer"
+                              className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm"
+                            />
+                          </label>
+                          <label className="block text-body-sm">
+                            <span className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-on-surface-variant">Catatan (opsional)</span>
+                            <textarea
+                              value={transferForm.note}
+                              onChange={(event) => setTransferForm((prev) => ({ ...prev, note: event.target.value }))}
+                              rows={2}
+                              className="w-full border border-outline-variant/70 bg-surface-lowest px-3 py-2 text-body-sm"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => void laporkanTransfer()}
+                            disabled={confirmingHandover || !PLATFORM_BANK_CONFIGURED || (!transferForm.reference.trim() && !transferForm.proof.trim())}
+                            className="border border-outline-variant/70 bg-kuning-utama px-4 py-2 text-label-md font-bold uppercase text-on-surface shadow-sm disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {confirmingHandover ? "Mengirim..." : "Kirim Laporan Transfer"}
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               ) : null}
             </section>

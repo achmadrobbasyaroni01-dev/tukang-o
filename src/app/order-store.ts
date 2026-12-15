@@ -46,7 +46,35 @@ export type OrderHandover = {
   confirmedAt?: string;
   confirmedBy?: string;
   confirmedByName?: string;
+  paymentConfirmedAt?: string;
+  paymentConfirmedBy?: string;
+  paymentConfirmedByName?: string;
+  settlementSource?: string;
 };
+
+export type OrderBill = {
+  serviceAmount: number;
+  platformFee: number;
+  totalAmount: number;
+  paymentMethod: "CASH" | "TRANSFER";
+  paymentStatus: "PENDING" | "CASH_CONFIRMED" | "PAID";
+  cashConfirmedAt?: string;
+  paidAt?: string;
+};
+
+export type PriceStatus = "BELUM_DIAJUKAN" | "DIAJUKAN" | "DITOLAK" | "DISEPAKATI";
+
+export interface PriceHistoryItem {
+  type: string;
+  amount?: number;
+  breakdown?: CostItem[];
+  note?: string;
+  reason?: string;
+  by?: string;
+  byName?: string;
+  at?: string;
+  recordedAt?: string;
+}
 
 export type ServiceOrder = {
   id: string;
@@ -69,6 +97,17 @@ export type ServiceOrder = {
   checklist?: OrderChecklistItem[];
   notas?: OrderMaterialNota[];
   handover?: OrderHandover;
+  bill?: OrderBill;
+  priceStatus: PriceStatus;
+  proposedServiceAmount?: number;
+  proposedBreakdown: CostItem[];
+  proposedNote?: string;
+  proposedAt?: string;
+  agreedServiceAmount?: number;
+  agreedBreakdown: CostItem[];
+  agreedAt?: string;
+  priceRejectedReason?: string;
+  priceHistory: PriceHistoryItem[];
 };
 
 export type CreateOrderInput = {
@@ -80,8 +119,6 @@ export type CreateOrderInput = {
   description: string;
   address: string;
   schedule?: string;
-  costBreakdown?: CostItem[];
-  totalCost?: number;
 };
 
 export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
@@ -116,6 +153,10 @@ function asNumber(value: unknown, fallback = 0): number {
 
 function asStringOrNull(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
+}
+
+function toRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
 function normalizeChecklist(value: unknown): OrderChecklistItem[] | undefined {
@@ -162,6 +203,10 @@ function normalizeHandover(value: unknown): OrderHandover | undefined {
     confirmedAt: asString(raw.confirmedAt) || undefined,
     confirmedBy: asString(raw.confirmedBy) || undefined,
     confirmedByName: asString(raw.confirmedByName) || undefined,
+    paymentConfirmedAt: asString(raw.paymentConfirmedAt) || undefined,
+    paymentConfirmedBy: asString(raw.paymentConfirmedBy) || undefined,
+    paymentConfirmedByName: asString(raw.paymentConfirmedByName) || undefined,
+    settlementSource: asString(raw.settlementSource) || undefined,
   };
 }
 
@@ -182,27 +227,98 @@ type ReviewRow = {
 
 type OrderRow = {
   id: string;
-  idempotency_key?: string | null;
+  idempotency_key: string | null;
   customer_id: string;
-  customer_name?: string | null;
-  tukang_id?: string | null;
-  tukang_name?: string | null;
+  customer_name: string | null;
+  tukang_id: string | null;
+  tukang_name: string | null;
   category: string;
-  category_label?: string | null;
+  category_label: string | null;
   description: string;
   address: string;
-  schedule?: string | null;
-  cost_breakdown?: unknown;
-  total_cost: number;
+  schedule: string | null;
+  cost_breakdown: unknown;
+  total_cost: number | null;
   status: string;
   created_at: string;
   updated_at: string;
   checklist?: unknown;
   notas?: unknown;
   handover?: unknown;
+  price_status?: string | null;
+  proposed_service_amount?: number | null;
+  proposed_breakdown?: unknown;
+  proposed_note?: string | null;
+  proposed_at?: string | null;
+  proposed_by?: string | null;
+  agreed_service_amount?: number | null;
+  agreed_breakdown?: unknown;
+  agreed_at?: string | null;
+  agreed_by?: string | null;
+  price_rejected_reason?: string | null;
+  price_history?: unknown;
 };
 
-function mapRowToOrder(row: OrderRow, review?: ReviewRow): ServiceOrder | null {
+type BillRow = {
+  order_id: string;
+  service_amount: number;
+  platform_fee: number;
+  total_amount: number;
+  payment_method: string;
+  payment_status: string;
+  cash_confirmed_at: string | null;
+  paid_at: string | null;
+};
+
+function normalizeBill(row: BillRow | undefined): OrderBill | undefined {
+  if (!row) return undefined;
+  const paymentStatus =
+    row.payment_status === "PAID"
+      ? "PAID"
+      : row.payment_status === "CASH_CONFIRMED"
+        ? "CASH_CONFIRMED"
+        : "PENDING";
+  return {
+    serviceAmount: asNumber(row.service_amount),
+    platformFee: asNumber(row.platform_fee),
+    totalAmount: asNumber(row.total_amount),
+    paymentMethod: row.payment_method === "TRANSFER" ? "TRANSFER" : "CASH",
+    paymentStatus,
+    cashConfirmedAt: row.cash_confirmed_at ?? undefined,
+    paidAt: row.paid_at ?? undefined,
+  };
+}
+
+function normalizePriceHistory(raw: unknown): PriceHistoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: PriceHistoryItem[] = [];
+  for (const item of raw) {
+    const row = toRecord(item);
+    if (!row) continue;
+    const type = asString(row.type);
+    if (!type) continue;
+    items.push({
+      type,
+      amount: typeof row.amount === "number" ? row.amount : undefined,
+      breakdown: normalizeCostBreakdown(row.breakdown),
+      note: asString(row.note) || undefined,
+      reason: asString(row.reason) || undefined,
+      by: asString(row.by) || undefined,
+      byName: asString(row.byName) || undefined,
+      at: asString(row.at) || undefined,
+      recordedAt: asString(row.recordedAt) || undefined,
+    });
+  }
+  return items;
+}
+
+function normalizePriceStatus(raw: unknown): PriceStatus {
+  const value = asString(raw);
+  if (value === "DIAJUKAN" || value === "DITOLAK" || value === "DISEPAKATI") return value;
+  return "BELUM_DIAJUKAN";
+}
+
+function mapRowToOrder(row: OrderRow, review?: ReviewRow, bill?: BillRow): ServiceOrder | null {
   const id = asString(row.id).trim();
   const customerId = asString(row.customer_id).trim();
   const category = asString(row.category).trim();
@@ -251,6 +367,19 @@ function mapRowToOrder(row: OrderRow, review?: ReviewRow): ServiceOrder | null {
     checklist: normalizeChecklist(row.checklist),
     notas: normalizeNotas(row.notas),
     handover: normalizeHandover(row.handover),
+    bill: normalizeBill(bill),
+    priceStatus: normalizePriceStatus(row.price_status),
+    proposedServiceAmount:
+      typeof row.proposed_service_amount === "number" ? row.proposed_service_amount : undefined,
+    proposedBreakdown: normalizeCostBreakdown(row.proposed_breakdown),
+    proposedNote: asString(row.proposed_note) || undefined,
+    proposedAt: row.proposed_at ?? undefined,
+    agreedServiceAmount:
+      typeof row.agreed_service_amount === "number" ? row.agreed_service_amount : undefined,
+    agreedBreakdown: normalizeCostBreakdown(row.agreed_breakdown),
+    agreedAt: row.agreed_at ?? undefined,
+    priceRejectedReason: asString(row.price_rejected_reason) || undefined,
+    priceHistory: normalizePriceHistory(row.price_history),
   };
 }
 
@@ -265,9 +394,12 @@ function notify() {
 
 async function fetchAllOrders(): Promise<ServiceOrder[]> {
   const supabase = createClient();
-  const [ordersRes, reviewsRes] = await Promise.all([
+  const [ordersRes, reviewsRes, billsRes] = await Promise.all([
     supabase.from("orders").select("*").order("created_at", { ascending: false }),
     supabase.from("reviews").select("order_id, customer_id, rating, comment, created_at"),
+    supabase
+      .from("finance_transactions")
+      .select("order_id, service_amount, platform_fee, total_amount, payment_method, payment_status, cash_confirmed_at, paid_at"),
   ]);
 
   if (ordersRes.error) {
@@ -283,12 +415,26 @@ async function fetchAllOrders(): Promise<ServiceOrder[]> {
     }
   }
 
+  const billByOrder = new Map<string, BillRow>();
+  if (!billsRes.error && Array.isArray(billsRes.data)) {
+    for (const bill of billsRes.data as BillRow[]) {
+      if (bill && bill.order_id) billByOrder.set(bill.order_id, bill);
+    }
+  }
+
   const orders: ServiceOrder[] = [];
   for (const row of (ordersRes.data ?? []) as OrderRow[]) {
-    const order = mapRowToOrder(row, reviewByOrder.get(row.id));
+    const order = mapRowToOrder(row, reviewByOrder.get(row.id), billByOrder.get(row.id));
     if (order) orders.push(order);
   }
   return orders;
+}
+
+export async function fetchOrderById(orderId: string): Promise<ServiceOrder | null> {
+  const supabase = createClient();
+  const { data, error } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
+  if (error || !data) return null;
+  return mapRowToOrder(data as OrderRow);
 }
 
 async function loadOrders(): Promise<void> {
@@ -367,11 +513,6 @@ export async function createOrder(input: CreateOrderInput): Promise<CreateOrderR
     if (existing) return { ok: true, order: existing };
   }
 
-  const costBreakdown = input.costBreakdown ?? [
-    { label: "Jasa survei & penanganan awal", amount: 50000 },
-    { label: "Estimasi perbaikan", amount: 150000 },
-  ];
-  const totalCost = input.totalCost ?? costBreakdown.reduce((sum, item) => sum + item.amount, 0);
   const now = new Date().toISOString();
 
   const row = {
@@ -386,8 +527,12 @@ export async function createOrder(input: CreateOrderInput): Promise<CreateOrderR
     description: input.description.trim(),
     address: input.address.trim(),
     schedule: input.schedule?.trim() || "Jadwal akan disepakati",
-    cost_breakdown: costBreakdown,
-    total_cost: totalCost,
+    cost_breakdown: [],
+    total_cost: 0,
+    price_status: "BELUM_DIAJUKAN",
+    proposed_breakdown: [],
+    agreed_breakdown: [],
+    price_history: [],
     status: "MENUNGGU_TUKANG",
     created_at: now,
     updated_at: now,
@@ -414,39 +559,18 @@ export async function acceptOrder(
   tukang: { id: string; name: string },
 ): Promise<AcceptOrderResult> {
   const supabase = createClient();
-  const now = new Date().toISOString();
 
-  const { data, error } = await supabase
-    .from("orders")
-    .update({
-      tukang_id: tukang.id,
-      tukang_name: tukang.name,
-      status: "DITERIMA",
-      updated_at: now,
-    })
-    .eq("id", orderId)
-    .eq("status", "MENUNGGU_TUKANG")
-    .is("tukang_id", null)
-    .select("*")
-    .maybeSingle();
-
+  // Validasi membership, deposit, status akun, dan ketersediaan pesanan
+  // dilakukan di database (RPC atomic), bukan di browser.
+  const { error } = await supabase.rpc("tukang_accept_order", { p_order_id: orderId });
   if (error) return { ok: false, reason: error.message };
-  if (!data) {
-    const current = cachedOrders.find((order) => order.id === orderId);
-    if (!current) return { ok: false, reason: "Pesanan tidak ditemukan." };
-    if (current.tukangId && current.tukangId !== tukang.id) {
-      return { ok: false, reason: "Pesanan ini sudah diterima tukang lain." };
-    }
-    if (current.status !== "MENUNGGU_TUKANG") {
-      return { ok: false, reason: "Status pesanan tidak memungkinkan penerimaan." };
-    }
-    return { ok: false, reason: "Pesanan tidak dapat diterima. Muat ulang dan coba lagi." };
-  }
-
-  const order = mapRowToOrder(data as OrderRow);
-  if (!order) return { ok: false, reason: "Gagal memproses data pesanan." };
 
   await loadOrders();
+  const order = cachedOrders.find((item) => item.id === orderId) ?? (await fetchOrderById(orderId));
+  if (!order) return { ok: false, reason: "Pesanan diterima tetapi gagal dimuat ulang. Muat ulang halaman." };
+  if (order.tukangId && order.tukangId !== tukang.id) {
+    return { ok: false, reason: "Pesanan ini sudah diterima tukang lain." };
+  }
   return { ok: true, order };
 }
 
@@ -548,127 +672,194 @@ export type HandoverResult =
 
 export async function submitHandover(
   orderId: string,
-  tukang: { id: string; name: string },
-  work: { checklist: OrderChecklistItem[]; notas: OrderMaterialNota[] },
+  serviceAmount?: number,
 ): Promise<HandoverResult> {
-  const checklist = work.checklist.filter((item) => item.id && item.label);
-  if (!checklist.length || checklist.some((item) => !item.done)) {
-    return { ok: false, reason: "Lengkapi seluruh checklist prosedur teknis terlebih dahulu." };
+  if (serviceAmount !== undefined && (!Number.isInteger(serviceAmount) || serviceAmount <= 0)) {
+    return { ok: false, reason: "Harga jasa final wajib diisi dengan angka bulat positif." };
   }
 
   const supabase = createClient();
-  const current = cachedOrders.find((order) => order.id === orderId);
-  if (!current) return { ok: false, reason: "Pesanan tidak ditemukan." };
-  if (current.tukangId !== tukang.id) {
-    return { ok: false, reason: "Pekerjaan ini bukan milik tukang yang sedang login." };
-  }
-  if (current.status === "MENUNGGU_SERAH_TERIMA" || current.status === "SELESAI") {
-    return { ok: true, order: current, alreadySubmitted: true };
-  }
-  if (current.status !== "DITERIMA" && current.status !== "DALAM_PENGERJAAN") {
-    return { ok: false, reason: "Status pekerjaan tidak memungkinkan penyelesaian." };
-  }
-
-  const submittedAt = new Date().toISOString();
-  const finalChecklist = checklist.map((item) => ({
-    ...item,
-    updatedAt: item.updatedAt ?? submittedAt,
-  }));
-  const handover: OrderHandover = {
-    submittedAt,
-    submittedBy: tukang.id,
-    submittedByName: tukang.name,
-  };
-
-  const { data, error } = await supabase
-    .from("orders")
-    .update({
-      status: "MENUNGGU_SERAH_TERIMA",
-      checklist: finalChecklist,
-      notas: work.notas.map((item) => ({ ...item })),
-      handover,
-      updated_at: submittedAt,
-    })
-    .eq("id", orderId)
-    .eq("tukang_id", tukang.id)
-    .select("*")
-    .maybeSingle();
-
+  // Harga final dan tagihan transfer dicatat oleh RPC atomic. Tukang mengirim
+  // harga final hasil kesepakatan offline; RPC memvalidasi nominal, kepemilikan
+  // pesanan, status, dan checklist sebelum membuat tagihan PENDING.
+  const { data, error } = await supabase.rpc("tukang_submit_handover", {
+    p_order_id: orderId,
+    p_service_amount: serviceAmount ?? null,
+  });
   if (error) return { ok: false, reason: error.message };
-  if (!data) return { ok: false, reason: "Gagal menyimpan pengajuan serah terima." };
-
-  const order = mapRowToOrder(data as OrderRow);
-  if (!order) return { ok: false, reason: "Gagal memproses data pesanan." };
 
   await loadOrders();
-  return { ok: true, order, alreadySubmitted: false };
+  const order = cachedOrders.find((item) => item.id === orderId) ?? (await fetchOrderById(orderId));
+  if (!order) return { ok: false, reason: "Serah terima tersimpan tetapi pesanan gagal dimuat ulang." };
+
+  const alreadySubmitted =
+    !!data && typeof data === "object" && (data as Record<string, unknown>).already_submitted === true;
+  return { ok: true, order, alreadySubmitted };
+}
+
+export type PriceActionResult = { ok: true } | { ok: false; reason: string };
+
+export async function proposeOrderPrice(
+  orderId: string,
+  serviceAmount: number,
+  breakdown: CostItem[],
+  note?: string,
+): Promise<PriceActionResult> {
+  if (!Number.isInteger(serviceAmount) || serviceAmount <= 0) {
+    return { ok: false, reason: "Nominal harga jasa harus angka bulat positif." };
+  }
+  const supabase = createClient();
+  const { error } = await supabase.rpc("tukang_propose_price", {
+    p_order_id: orderId,
+    p_service_amount: serviceAmount,
+    p_breakdown: breakdown,
+    p_note: note?.trim() || null,
+  });
+  if (error) return { ok: false, reason: error.message };
+  await loadOrders();
+  return { ok: true };
+}
+
+export async function approveOrderPrice(orderId: string): Promise<PriceActionResult> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc("client_approve_price", { p_order_id: orderId });
+  if (error) return { ok: false, reason: error.message };
+  await loadOrders();
+  return { ok: true };
+}
+
+export async function rejectOrderPrice(orderId: string, reason?: string): Promise<PriceActionResult> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc("client_reject_price", {
+    p_order_id: orderId,
+    p_reason: reason?.trim() || null,
+  });
+  if (error) return { ok: false, reason: error.message };
+  await loadOrders();
+  return { ok: true };
 }
 
 export type ConfirmHandoverResult =
   | { ok: true; order: ServiceOrder; alreadyConfirmed: boolean }
   | { ok: false; reason: string };
 
-export async function confirmHandover(
-  orderId: string,
-  customer: { id: string; name: string },
-): Promise<ConfirmHandoverResult> {
+export type PaymentReportStatus = "PENDING" | "NEEDS_CLARIFICATION" | "APPROVED" | "REJECTED";
+
+export type PaymentReport = {
+  id: string;
+  orderId: string;
+  customerId: string;
+  tukangId: string | null;
+  amount: number;
+  note: string | null;
+  paymentMethod: "CASH" | "TRANSFER";
+  paymentReference: string | null;
+  paymentProof: string | null;
+  status: PaymentReportStatus;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  decisionReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type PaymentReportRow = {
+  id: string;
+  order_id: string;
+  customer_id: string;
+  tukang_id: string | null;
+  amount: number | null;
+  note: string | null;
+  payment_method: string;
+  payment_reference: string | null;
+  payment_proof: string | null;
+  status: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  decision_reason: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+function normalizeReportStatus(value: string): PaymentReportStatus {
+  if (value === "NEEDS_CLARIFICATION" || value === "APPROVED" || value === "REJECTED") return value;
+  return "PENDING";
+}
+
+export async function fetchPaymentReports(): Promise<PaymentReport[]> {
   const supabase = createClient();
-  const current = cachedOrders.find((order) => order.id === orderId);
-  if (!current) return { ok: false, reason: "Pesanan tidak ditemukan." };
-  if (current.customerId !== customer.id) {
-    return { ok: false, reason: "Hanya pemilik pesanan yang dapat mengonfirmasi serah terima." };
-  }
-  if (current.status === "SELESAI" && current.handover?.confirmedAt) {
-    return { ok: true, order: current, alreadyConfirmed: true };
-  }
-  if (current.status !== "MENUNGGU_SERAH_TERIMA") {
-    return { ok: false, reason: "Pesanan belum menunggu serah terima." };
-  }
-
-  const confirmedAt = new Date().toISOString();
-  const handover: OrderHandover = current.handover
-    ? {
-        ...current.handover,
-        confirmedAt,
-        confirmedBy: customer.id,
-        confirmedByName: customer.name,
-      }
-    : {
-        submittedAt: confirmedAt,
-        submittedBy: current.tukangId ?? "",
-        submittedByName: current.tukangName ?? "Tukang",
-        confirmedAt,
-        confirmedBy: customer.id,
-        confirmedByName: customer.name,
-      };
-
   const { data, error } = await supabase
-    .from("orders")
-    .update({
-      status: "SELESAI",
-      handover,
-      updated_at: confirmedAt,
-    })
-    .eq("id", orderId)
-    .eq("customer_id", customer.id)
-    .eq("status", "MENUNGGU_SERAH_TERIMA")
-    .select("*")
-    .maybeSingle();
+    .from("cash_payment_reports")
+    .select(
+      "id, order_id, customer_id, tukang_id, amount, note, payment_method, payment_reference, payment_proof, status, reviewed_by, reviewed_at, decision_reason, created_at, updated_at",
+    )
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as PaymentReportRow[])
+    .filter((row) => row && typeof row.id === "string")
+    .map((row) => ({
+      id: row.id,
+      orderId: row.order_id,
+      customerId: row.customer_id,
+      tukangId: row.tukang_id,
+      amount: asNumber(row.amount),
+      note: row.note,
+      paymentMethod: row.payment_method === "CASH" ? "CASH" : "TRANSFER",
+      paymentReference: row.payment_reference,
+      paymentProof: row.payment_proof,
+      status: normalizeReportStatus(row.status),
+      reviewedBy: row.reviewed_by,
+      reviewedAt: row.reviewed_at,
+      decisionReason: row.decision_reason,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+}
 
-  if (error) return { ok: false, reason: error.message };
-  if (!data) {
-    const fresh = cachedOrders.find((order) => order.id === orderId);
-    if (fresh?.status === "SELESAI" && fresh.handover?.confirmedAt) {
-      return { ok: true, order: fresh, alreadyConfirmed: true };
-    }
-    return { ok: false, reason: "Gagal menyimpan konfirmasi serah terima." };
+export async function reportTransferPayment(
+  orderId: string,
+  reference: string,
+  proof: string,
+  note?: string,
+): Promise<PriceActionResult> {
+  if (!reference.trim() && !proof.trim()) {
+    return { ok: false, reason: "Isi referensi atau bukti transfer terlebih dahulu." };
   }
+  const supabase = createClient();
+  const { error } = await supabase.rpc("customer_report_transfer_payment", {
+    p_order_id: orderId,
+    p_reference: reference.trim() || null,
+    p_proof: proof.trim() || null,
+    p_note: note?.trim() || null,
+  });
+  if (error) return { ok: false, reason: error.message };
+  return { ok: true };
+}
 
-  const order = mapRowToOrder(data as OrderRow);
-  if (!order) return { ok: false, reason: "Gagal memproses data pesanan." };
+export async function clarifyPaymentReport(reportId: string, note: string): Promise<PriceActionResult> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc("customer_clarify_payment_report", {
+    p_report_id: reportId,
+    p_note: note.trim(),
+  });
+  if (error) return { ok: false, reason: error.message };
+  return { ok: true };
+}
 
+export async function reviewTransferPayment(
+  reportId: string,
+  decision: "APPROVE" | "REJECT" | "CLARIFY",
+  reason?: string,
+): Promise<PriceActionResult> {
+  const supabase = createClient();
+  const { error } = await supabase.rpc("admin_review_transfer_payment", {
+    p_report_id: reportId,
+    p_decision: decision,
+    p_reason: reason?.trim() || null,
+  });
+  if (error) return { ok: false, reason: error.message };
   await loadOrders();
-  return { ok: true, order, alreadyConfirmed: false };
+  return { ok: true };
 }
 
 export type CancelOrderResult =
